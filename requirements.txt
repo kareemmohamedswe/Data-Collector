@@ -1,0 +1,7 @@
+duckdb
+pyarrow
+phonenumbers
+requests
+fastapi
+uvicorn[standard]
+osmium

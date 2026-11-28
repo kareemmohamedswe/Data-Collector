@@ -1,0 +1,10 @@
+.venv/
+node_modules/
+data/
+.tools/
+web/dist/
+# secrets for the hPanel environment panel (no leading dot, so a .env* rule would miss it)
+hostinger.env
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,17 @@
+// `npm install` at the root is the whole deploy (Hostinger runs it): build the UI into web/dist, then set up Python.
+// NODE_ENV=production on the host makes npm skip devDependencies, and Vite is one, hence --include=dev.
+const { spawnSync } = require('child_process')
+const path = require('path')
+
+const ROOT = path.join(__dirname, '..')
+const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+
+function sh(args) {
+  console.log(`[postinstall] $ npm ${args.join(' ')}`)
+  const r = spawnSync(npm, args, { stdio: 'inherit', cwd: ROOT })
+  if (r.status !== 0) process.exit(r.status || 1)
+}
+
+sh(['--prefix', 'web', 'install', '--include=dev', '--no-audit', '--no-fund'])
+sh(['--prefix', 'web', 'run', 'build'])
+require('./python').ensure()

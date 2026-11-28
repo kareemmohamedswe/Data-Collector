@@ -1,0 +1,20 @@
+{
+  "name": "leads-collector",
+  "private": true,
+  "description": "Collect B2B leads from open map data, business registries and paid place APIs for any country and category",
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js",
+    "start": "node server.js",
+    "build": "npm --prefix web run build",
+    "python": "node scripts/python.js",
+    "setup": "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && npm --prefix web install",
+    "api": ".venv/bin/uvicorn app:app --app-dir server --port 3001 --reload --reload-dir server --reload-dir collector",
+    "web": "npm --prefix web run dev",
+    "dev": "npm run api & npm run web",
+    "zip": "rm -f ../leads-collector.zip && zip -qr ../leads-collector.zip . -x '.venv/*' '.tools/*' 'node_modules/*' '*/node_modules/*' 'data/*' 'web/dist/*' 'hostinger.env' '*__pycache__*' '.DS_Store' && echo ../leads-collector.zip"
+  },
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  }
+}
