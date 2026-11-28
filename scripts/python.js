@@ -18,8 +18,16 @@ function sh(cmd, args, opts = {}) {
   if (r.status !== 0) throw new Error(`${path.basename(cmd)} exited with ${r.status ?? r.error}`)
 }
 
+// why .venv can't run the app (null when it can): missing, or the import check's last line of error
+function problem() {
+  if (!fs.existsSync(VENV_PY)) return fs.existsSync(path.join(ROOT, '.venv')) ? '.venv/bin/python is missing or a broken link' : 'no .venv yet'
+  const r = spawnSync(VENV_PY, ['-c', CHECK], { encoding: 'utf8' })
+  if (r.status === 0) return null
+  return (r.error && String(r.error)) || (r.stderr || '').trim().split('\n').pop() || `exited with ${r.status}`
+}
+
 function ready() {
-  return fs.existsSync(VENV_PY) && spawnSync(VENV_PY, ['-c', CHECK], { stdio: 'ignore' }).status === 0
+  return problem() === null
 }
 
 function uv() {
@@ -47,14 +55,22 @@ function ensure() {
   const bin = uv()
   // the interpreter and the cache stay in the app folder; the cache goes once the packages are copied in
   const env = { ...process.env, UV_PYTHON_INSTALL_DIR: path.join(TOOLS, 'python'), UV_CACHE_DIR: path.join(TOOLS, 'cache'),
-    UV_LINK_MODE: 'copy', UV_NO_PROGRESS: '1' }
+    UV_LINK_MODE: 'copy', UV_NO_PROGRESS: '1',
+    // hosting accounts cap processes and threads (CloudLinux LVE), and uv would start one thread per server core
+    UV_CONCURRENT_DOWNLOADS: '4', UV_CONCURRENT_INSTALLS: '2', UV_CONCURRENT_BUILDS: '1', RAYON_NUM_THREADS: '2', TOKIO_WORKER_THREADS: '2' }
   sh(bin, ['venv', '--clear', '--python', PYTHON, path.join(ROOT, '.venv')], { env })
   sh(bin, ['pip', 'install', '--python', VENV_PY, '-r', path.join(ROOT, 'requirements.txt')], { env })
   fs.rmSync(path.join(TOOLS, 'cache'), { recursive: true, force: true })
-  if (!ready()) throw new Error(`.venv was built but cannot import: ${CHECK}`)
+  const left = problem()
+  if (left) throw new Error(`.venv was built but cannot run the app: ${left}`)
   console.log('[python] .venv is ready')
 }
 
-module.exports = { ensure, ready, VENV_PY }
+module.exports = { ensure, ready, problem, VENV_PY }
 
-if (require.main === module) ensure()
+if (require.main === module) {
+  try { ensure() } catch (e) {
+    console.error(`[python] setup failed: ${e.message}`)   // server.js shows this line at /healthz
+    process.exit(1)
+  }
+}

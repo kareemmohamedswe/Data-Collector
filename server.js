@@ -50,13 +50,26 @@ function killStale() {
 }
 
 async function startApi() {
-  if (!python.ready()) {
-    apiNote = 'installing Python packages (first start only)'
-    console.log('[server] .venv is missing or broken, setting it up')
-    // its own process, so the setup's minutes of downloads don't block the UI
-    const code = await new Promise((done) => spawn(process.execPath, [path.join(ROOT, 'scripts', 'python.js')], { stdio: 'inherit', cwd: ROOT }).on('exit', done))
+  const why = python.problem()
+  if (why) {
+    apiNote = `installing Python packages (first start only; .venv: ${why})`
+    console.log(`[server] .venv can't run the app (${why}), setting it up`)
+    // its own process, so the setup's minutes of downloads don't block the UI; its last lines say why it failed
+    const tail = []
+    const code = await new Promise((done) => {
+      const child = spawn(process.execPath, [path.join(ROOT, 'scripts', 'python.js')], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+      for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+        from.on('data', (b) => {
+          to.write(b)
+          tail.push(...String(b).split('\n').map((l) => l.trim()).filter(Boolean))
+          tail.splice(0, Math.max(0, tail.length - 6))
+        })
+      }
+      child.on('error', (e) => { tail.push(String(e)); done(1) })
+      child.on('exit', done)
+    })
     if (code !== 0) {
-      apiNote = 'Python setup failed, see the app log'
+      apiNote = `Python setup failed (retrying in 1 min): ${tail.slice(-3).join(' | ').slice(-400)}`
       setTimeout(startApi, 60_000)
       return
     }
