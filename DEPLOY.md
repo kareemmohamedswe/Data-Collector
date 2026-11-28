@@ -9,6 +9,8 @@ The app is Python (FastAPI, DuckDB) behind a small Node front door. One `npm ins
 
 Nothing is installed system-wide, so the host's own Python doesn't matter.
 
+Tested on Linux (x86-64, Node 22, `NODE_ENV=production`, non-root user, 2026-11-29): the install, the password gate, `/healthz` and a Bahrain Wikidata run all work.
+
 `npm start` runs `server.js`, which:
 
 - asks for a password (`APP_USER` / `APP_PASSWORD`, HTTP Basic);
@@ -27,7 +29,7 @@ If `NODE_ENV=production` and no password is set, it refuses to start.
 
    | Setting | Value |
    |---|---|
-   | Node version | 20 or newer |
+   | Node version | 22 (or 20.19+; Vite 8 refuses anything older) |
    | Application root | the project root |
    | Install command | `npm install` |
    | Start command / entry file | `npm start` / `server.js` |
