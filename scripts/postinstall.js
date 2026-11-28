@@ -14,4 +14,5 @@ function sh(args) {
 
 sh(['--prefix', 'web', 'install', '--include=dev', '--no-audit', '--no-fund'])
 sh(['--prefix', 'web', 'run', 'build'])
-require('./python').ensure()
+// Python is not fatal here: server.js sets it up on start when this didn't, and says why at /healthz
+try { require('./python').ensure() } catch (e) { console.warn(`[postinstall] Python setup failed, server.js will retry on start: ${e.message}`) }

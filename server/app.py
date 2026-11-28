@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLLECTOR = os.path.join(ROOT, "collector")
-PY = os.path.join(ROOT, ".venv", "bin", "python")
+PY = sys.executable   # the venv the API runs in (in production ~/leads-python, see scripts/python.js)
 sys.path.insert(0, COLLECTOR)
 from lib import countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
 RUNS = os.path.join(DATA, "runs")

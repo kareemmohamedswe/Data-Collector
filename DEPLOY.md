@@ -5,7 +5,7 @@ Target: **data.kareemmohamed.online**, a Hostinger **managed Node.js app**, set 
 The app is Python (FastAPI, DuckDB) behind a small Node front door. One `npm install` does the whole build:
 
 1. builds the UI into `web/dist`;
-2. downloads **uv** and a standalone **Python 3.12** into `.tools/`, then installs `requirements.txt` into `.venv/`.
+2. downloads **uv** and a standalone **Python 3.12**, then installs `requirements.txt` into a venv. In production that is `~/leads-python`, outside the app folder: Hostinger copies each build into a new `hbuilds/versions/<id>` folder and the copy loses the executable bit, so programs built inside it fail with `EACCES`. Outside it, the venv keeps working and every later deploy reuses it; it is only updated when `requirements.txt` changes.
 
 Nothing is installed system-wide, so the host's own Python doesn't matter.
 
@@ -45,7 +45,7 @@ If `NODE_ENV=production` and no password is set, it refuses to start.
 
 Push to GitHub or upload a new zip, then redeploy. Runs and caches live in `~/leads-data` (or `LC_DATA_DIR`), outside the app folder, so they survive a redeploy.
 
-If the app folder is replaced and `.venv` is missing or broken, the server rebuilds it on start. The UI loads at once, and the API answers once the rebuild finishes (`/healthz` shows `installing Python packages`).
+If the venv is missing or broken (or `requirements.txt` changed), the server rebuilds it on start. The UI loads at once, and the API answers once the rebuild finishes (`/healthz` shows `installing Python packages`). If the setup fails, `/healthz` shows the error and the server retries every minute.
 
 ## Limits of shared hosting
 
@@ -60,6 +60,7 @@ If the app folder is replaced and `.venv` is missing or broken, the server rebui
 |---|---|---|
 | `APP_USER` / `APP_PASSWORD` | `admin` / none | Login. The password is required when `NODE_ENV=production`. |
 | `LC_DATA_DIR` | `~/leads-data` in production, `./data` otherwise | Runs and download caches. |
+| `LC_PYTHON_DIR` | `~/leads-python` in production, the project folder otherwise | Where uv, Python and the venv live. |
 | `LC_DUCKDB_MEMORY` / `LC_DUCKDB_THREADS` | `4GB` / `8` | DuckDB limits for Overture and Foursquare. |
 | `LC_WEB_WORKERS` | `32` | Parallel website reads in the enrichment step. |
 | `APIFY_TOKEN`, `HERE_API_KEY`, `TOMTOM_API_KEY`, `GOOGLE_MAPS_API_KEY`, `HF_TOKEN` | none | Used when the run form leaves the key empty. |

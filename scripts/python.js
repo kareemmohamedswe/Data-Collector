@@ -1,13 +1,26 @@
-// Python for the API and the collector, inside the app folder: .venv, built by uv with its own CPython when the
-// host has no suitable one. Nothing is installed system-wide, so it works on managed hosting without root.
-//   node scripts/python.js          set up (skipped when .venv already imports everything)
+// Python for the API and the collector: a venv built by uv with its own CPython, so nothing is installed system-wide
+// and it works on managed hosting without root.
+//   node scripts/python.js          set up (skipped when the venv already runs the app)
+//
+// Where it lives:
+//   - production: ~/leads-python (or LC_PYTHON_DIR). Hostinger builds each deploy and copies it into a new
+//     hbuilds/versions/<id> folder, and that copy drops the executable bit, so uv and python built inside the app
+//     folder fail with EACCES. Outside it, the venv keeps its permissions and is reused by every later deploy.
+//   - otherwise: .venv and .tools in the project, as `npm run api` expects.
 const { spawnSync } = require('child_process')
+const crypto = require('crypto')
 const fs = require('fs')
+const os = require('os')
 const path = require('path')
 
 const ROOT = path.join(__dirname, '..')
-const TOOLS = path.join(ROOT, '.tools')
-const VENV_PY = path.join(ROOT, '.venv', 'bin', 'python')
+const BASE = path.resolve(process.env.LC_PYTHON_DIR
+  || (process.env.NODE_ENV === 'production' ? path.join(os.homedir(), 'leads-python') : ROOT))
+const TOOLS = path.join(BASE, '.tools')
+const VENV = path.join(BASE, '.venv')
+const VENV_PY = path.join(VENV, 'bin', 'python')
+const STAMP = path.join(VENV, '.requirements-sha256')   // the requirements.txt the venv was last installed from
+const REQUIREMENTS = path.join(ROOT, 'requirements.txt')
 const UV_VERSION = '0.13.1'
 const PYTHON = '3.12'
 const CHECK = 'import duckdb, fastapi, uvicorn, osmium, phonenumbers, requests, pyarrow'
@@ -18,12 +31,24 @@ function sh(cmd, args, opts = {}) {
   if (r.status !== 0) throw new Error(`${path.basename(cmd)} exited with ${r.status ?? r.error}`)
 }
 
-// why .venv can't run the app (null when it can): missing, or the import check's last line of error
-function problem() {
-  if (!fs.existsSync(VENV_PY)) return fs.existsSync(path.join(ROOT, '.venv')) ? '.venv/bin/python is missing or a broken link' : 'no .venv yet'
+function wanted() {
+  return crypto.createHash('sha256').update(fs.readFileSync(REQUIREMENTS)).digest('hex')
+}
+
+// why the interpreter can't run the app's imports (null when it can)
+function broken() {
+  if (!fs.existsSync(VENV_PY)) return fs.existsSync(VENV) ? `${VENV_PY} is missing or a broken link` : `no venv yet in ${BASE}`
   const r = spawnSync(VENV_PY, ['-c', CHECK], { encoding: 'utf8' })
   if (r.status === 0) return null
   return (r.error && String(r.error)) || (r.stderr || '').trim().split('\n').pop() || `exited with ${r.status}`
+}
+
+// why the venv can't run the app as it is now (null when it can)
+function problem() {
+  const why = broken()
+  if (why) return why
+  if (fs.existsSync(STAMP) && fs.readFileSync(STAMP, 'utf8').trim() !== wanted()) return 'requirements.txt changed'
+  return null
 }
 
 function ready() {
@@ -37,6 +62,9 @@ function uv() {
   }[`${process.platform}-${process.arch}`]
   if (!target) throw new Error(`no uv build for ${process.platform}-${process.arch}`)
   const bin = path.join(TOOLS, `uv-${target}`, 'uv')
+  if (fs.existsSync(bin) && spawnSync(bin, ['--version'], { stdio: 'ignore' }).status !== 0) {
+    fs.rmSync(path.dirname(bin), { recursive: true, force: true })   // copied without its executable bit, or damaged
+  }
   if (!fs.existsSync(bin)) {
     fs.mkdirSync(TOOLS, { recursive: true })
     const tgz = path.join(TOOLS, 'uv.tar.gz')
@@ -48,22 +76,27 @@ function uv() {
 }
 
 function ensure() {
-  if (ready()) {
-    console.log('[python] .venv is ready')
+  const why = problem()
+  if (!why) {
+    if (!fs.existsSync(STAMP)) fs.writeFileSync(STAMP, wanted())
+    console.log(`[python] venv is ready (${VENV})`)
     return
   }
+  console.log(`[python] setting up ${VENV}: ${why}`)
   const bin = uv()
-  // the interpreter and the cache stay in the app folder; the cache goes once the packages are copied in
+  // the interpreter and the cache stay next to the venv; the cache goes once the packages are copied in
   const env = { ...process.env, UV_PYTHON_INSTALL_DIR: path.join(TOOLS, 'python'), UV_CACHE_DIR: path.join(TOOLS, 'cache'),
     UV_LINK_MODE: 'copy', UV_NO_PROGRESS: '1',
     // hosting accounts cap processes and threads (CloudLinux LVE), and uv would start one thread per server core
     UV_CONCURRENT_DOWNLOADS: '4', UV_CONCURRENT_INSTALLS: '2', UV_CONCURRENT_BUILDS: '1', RAYON_NUM_THREADS: '2', TOKIO_WORKER_THREADS: '2' }
-  sh(bin, ['venv', '--clear', '--python', PYTHON, path.join(ROOT, '.venv')], { env })
-  sh(bin, ['pip', 'install', '--python', VENV_PY, '-r', path.join(ROOT, 'requirements.txt')], { env })
+  // a working venv is updated in place, so a running app on the old version keeps its interpreter
+  if (broken()) sh(bin, ['venv', '--clear', '--python', PYTHON, VENV], { env })
+  sh(bin, ['pip', 'install', '--python', VENV_PY, '-r', REQUIREMENTS], { env })
   fs.rmSync(path.join(TOOLS, 'cache'), { recursive: true, force: true })
-  const left = problem()
-  if (left) throw new Error(`.venv was built but cannot run the app: ${left}`)
-  console.log('[python] .venv is ready')
+  const left = broken()
+  if (left) throw new Error(`the venv was built but cannot run the app: ${left}`)
+  fs.writeFileSync(STAMP, wanted())
+  console.log(`[python] venv is ready (${VENV})`)
 }
 
 module.exports = { ensure, ready, problem, VENV_PY }

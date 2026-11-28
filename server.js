@@ -52,8 +52,8 @@ function killStale() {
 async function startApi() {
   const why = python.problem()
   if (why) {
-    apiNote = `installing Python packages (first start only; .venv: ${why})`
-    console.log(`[server] .venv can't run the app (${why}), setting it up`)
+    apiNote = `installing Python packages (first start only; venv: ${why})`
+    console.log(`[server] the Python venv can't run the app (${why}), setting it up`)
     // its own process, so the setup's minutes of downloads don't block the UI; its last lines say why it failed
     const tail = []
     const code = await new Promise((done) => {
