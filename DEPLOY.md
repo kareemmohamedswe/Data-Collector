@@ -1,6 +1,6 @@
 # Deploying Leads Collector on Hostinger
 
-Target: **leads.elrayes-ac.com**, a Hostinger **managed Node.js app**, set up the same way as Step (step.elrayes-ac.com).
+Target: **data.kareemmohamed.online**, a Hostinger **managed Node.js app**, set up the same way as Step (step.elrayes-ac.com).
 
 The app is Python (FastAPI, DuckDB) behind a small Node front door. One `npm install` does the whole build:
 
@@ -21,8 +21,8 @@ If `NODE_ENV=production` and no password is set, it refuses to start.
 
 ## First deploy
 
-1. **Subdomain.** In hPanel, open **elrayes-ac.com → Domains → Subdomains** and create `leads`.
-2. **Node.js app.** In hPanel, go to **Websites → Add website → Node.js app**, choose `leads.elrayes-ac.com`, and pick one source:
+1. **Subdomain.** In hPanel, open **kareemmohamed.online → Domains → Subdomains** and create `data`. If the domain's DNS is not on Hostinger, add a record for `data` where it is managed, as hPanel shows.
+2. **Node.js app.** In hPanel, go to **Websites → Add website → Node.js app**, choose `data.kareemmohamed.online`, and pick one source:
    - **GitHub:** connect the repository. It must not contain `hostinger.env`, which `.gitignore` already excludes.
    - **Upload:** run `npm run zip` on your Mac and upload `../leads-collector.zip`. The zip leaves out `.venv`, `node_modules`, `data` and `hostinger.env`.
 3. **Build settings.**
@@ -35,15 +35,15 @@ If `NODE_ENV=production` and no password is set, it refuses to start.
    | Start command / entry file | `npm start` / `server.js` |
    | `PORT` | leave unset; Hostinger provides it |
 
-4. **Environment variables.** Paste the contents of `hostinger.env` into the app's environment panel. Before saving, check that `LC_DATA_DIR` matches your real home path: hPanel → File Manager shows it, e.g. `/home/u514696032`.
+4. **Environment variables.** Paste the contents of `hostinger.env` into the app's environment panel. Runs and caches go to `~/leads-data` in the hosting account's home folder, so there is no path to fill in.
 5. **Deploy.** The first install takes about 3–5 minutes, because it downloads around 120 MB of Python and packages.
 6. **Check.**
-   - Open `https://leads.elrayes-ac.com/healthz`. It should show `{"ok":true,"api":"up"}` and needs no password.
-   - Open `https://leads.elrayes-ac.com`, sign in as `admin` with the password from `hostinger.env`, and start a small run (e.g. Bahrain, Wikidata only).
+   - Open `https://data.kareemmohamed.online/healthz`. It should show `{"ok":true,"api":"up"}` and needs no password.
+   - Open `https://data.kareemmohamed.online`, sign in as `admin` with the password from `hostinger.env`, and start a small run (e.g. Bahrain, Wikidata only).
 
 ## Updating
 
-Push to GitHub or upload a new zip, then redeploy. Runs and caches live in `LC_DATA_DIR`, outside the app folder, so they survive a redeploy.
+Push to GitHub or upload a new zip, then redeploy. Runs and caches live in `~/leads-data` (or `LC_DATA_DIR`), outside the app folder, so they survive a redeploy.
 
 If the app folder is replaced and `.venv` is missing or broken, the server rebuilds it on start. The UI loads at once, and the API answers once the rebuild finishes (`/healthz` shows `installing Python packages`).
 
@@ -59,7 +59,7 @@ If the app folder is replaced and `.venv` is missing or broken, the server rebui
 | Variable | Default | Purpose |
 |---|---|---|
 | `APP_USER` / `APP_PASSWORD` | `admin` / none | Login. The password is required when `NODE_ENV=production`. |
-| `LC_DATA_DIR` | `./data` | Runs and download caches. |
+| `LC_DATA_DIR` | `~/leads-data` in production, `./data` otherwise | Runs and download caches. |
 | `LC_DUCKDB_MEMORY` / `LC_DUCKDB_THREADS` | `4GB` / `8` | DuckDB limits for Overture and Foursquare. |
 | `LC_WEB_WORKERS` | `32` | Parallel website reads in the enrichment step. |
 | `APIFY_TOKEN`, `HERE_API_KEY`, `TOMTOM_API_KEY`, `GOOGLE_MAPS_API_KEY`, `HF_TOKEN` | none | Used when the run form leaves the key empty. |

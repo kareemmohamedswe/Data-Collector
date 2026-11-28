@@ -14,7 +14,9 @@ const python = require('./scripts/python')
 
 const ROOT = __dirname
 const DIST = path.join(ROOT, 'web', 'dist')
-const DATA = path.resolve(process.env.LC_DATA_DIR || path.join(ROOT, 'data'))
+// in production, the hosting account's home folder: outside the app folder, so a redeploy keeps runs and caches
+const DATA = path.resolve(process.env.LC_DATA_DIR
+  || (process.env.NODE_ENV === 'production' ? path.join(os.homedir(), 'leads-data') : path.join(ROOT, 'data')))
 const PORT = Number(process.env.PORT || 3000)
 const USER = process.env.APP_USER || 'admin'
 const PASSWORD = process.env.APP_PASSWORD || ''
