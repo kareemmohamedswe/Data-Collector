@@ -2,7 +2,7 @@
 shape (see `rec`), so the merge never needs to know where a row came from."""
 import json, os, re, threading, time
 import duckdb, requests
-from lib import (clean, phones_of, emails_of, split_links, overture_sector, osm_sector, sector_from_text,
+from lib import (db, clean, phones_of, emails_of, split_links, overture_sector, osm_sector, sector_from_text,
                  title_sub, EXCLUDE, S, AR, LATIN, DATA, DUCKDB, countries)
 
 UA = {"User-Agent": "LeadsCollector/1.0 (local research tool; contact: admin@localhost)"}
@@ -30,7 +30,7 @@ def split_names(primary, ar="", en=""):
 # ================================================================ Overture Maps
 
 def overture_releases():
-    con = duckdb.connect()
+    con = db()
     con.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
     rows = con.execute("""SELECT DISTINCT regexp_extract(file,'release/([^/]+)/',1) r
         FROM glob('s3://overturemaps-us-west-2/release/*/theme=places/type=place/*') ORDER BY r DESC""").fetchall()
@@ -63,7 +63,7 @@ def fetch_overture(cc, cfg, step, raw_dir):
             FROM read_parquet('{OVERTURE.format(rel=rel)}', hive_partitioning=1) WHERE {' AND '.join(where)}
             ) TO '{raw}.tmp' (FORMAT PARQUET, COMPRESSION ZSTD)"""
         for attempt in range(1, 5):
-            con = duckdb.connect()
+            con = db()
             con.execute(f"SET temp_directory='{raw_dir}/tmp'; {DUCKDB} INSTALL httpfs; LOAD httpfs;"
                         "SET s3_region='us-west-2'; SET http_retries=8; SET http_retry_wait_ms=2000; SET http_timeout=180000;"
                         "SET enable_progress_bar=true; SET enable_progress_bar_print=false;")
@@ -90,7 +90,7 @@ def fetch_overture(cc, cfg, step, raw_dir):
         os.replace(raw + ".tmp", shared)
         os.symlink(os.path.abspath(shared), raw)
 
-    con = duckdb.connect()
+    con = db()
     total = con.execute(f"SELECT count(*) FROM '{raw}'").fetchone()[0]
     step.progress(90, f"{total:,} مكان · جارٍ التوحيد")
     cur = con.execute(f"SELECT * FROM '{raw}' ORDER BY confidence DESC")

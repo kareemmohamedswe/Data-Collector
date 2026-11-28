@@ -47,6 +47,11 @@ Push to GitHub or upload a new zip, then redeploy. Runs and caches live in `~/le
 
 If the venv is missing or broken (or `requirements.txt` changed), the server rebuilds it on start. The UI loads at once, and the API answers once the rebuild finishes (`/healthz` shows `installing Python packages`). If the setup fails, `/healthz` shows the error and the server retries every minute.
 
+## When something fails
+
+- `/healthz` (no password) says whether the API is up, and if the Python setup failed, why.
+- `/api/debug` (signed in) lists the API's latest errors with the line they came from, plus the process limits Hostinger applies (threads, open files, memory). An API error also comes back in the response, so the browser's Network tab shows it.
+
 ## Limits of shared hosting
 
 - **Memory.** Hostinger kills a process that uses more memory than the plan allows. `hostinger.env` therefore caps DuckDB at 1 GB / 2 threads and the website reader at 8 parallel requests. If big countries fail with no error message, lower `LC_DUCKDB_MEMORY`; if the plan allows more, raise it.

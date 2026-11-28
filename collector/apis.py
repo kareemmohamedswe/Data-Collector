@@ -6,7 +6,7 @@ country (from its Overture download) and split a circle in four whenever it come
 import json, math, os, re, time
 from urllib.parse import urlparse, parse_qs
 import duckdb, requests
-from lib import clean, phones_of, emails_of, split_links, sector_from_text, title_sub, PRE, countries
+from lib import db, clean, phones_of, emails_of, split_links, sector_from_text, title_sub, PRE, countries
 from sources import rec, split_names, UA
 from extra import CACHE, FileLock, inside, GOOGLE_TERMS
 
@@ -30,7 +30,7 @@ def hotspots(cc, raw_dir, k, cell):
     """Up to k (lat, lon) centres of the busiest cells of `cell` degrees, busiest first."""
     raw = os.path.join(raw_dir, f"overture_{cc}.parquet")
     if os.path.exists(raw):
-        rows = duckdb.connect().execute(f"""SELECT round(lat / {cell}) * {cell}, round(lon / {cell}) * {cell}, count(*) n
+        rows = db().execute(f"""SELECT round(lat / {cell}) * {cell}, round(lon / {cell}) * {cell}, count(*) n
             FROM '{raw}' WHERE lat IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC LIMIT {k}""").fetchall()
         if rows:
             return [(r[0], r[1]) for r in rows]

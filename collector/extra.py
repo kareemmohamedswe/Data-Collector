@@ -3,7 +3,7 @@ AllThePlaces, UK Companies House and Google Places. Downloads that serve every r
 the AllThePlaces index, the Companies House file) live in data/cache and are fetched once."""
 import csv, fcntl, gzip, io, json, os, re, threading, time, zipfile
 import duckdb, requests
-from lib import (clean, phones_of, emails_of, split_links, osm_sector, sector_from_text, overture_sector, title_sub,
+from lib import (db, clean, phones_of, emails_of, split_links, osm_sector, sector_from_text, overture_sector, title_sub,
                  S, PRE, DATA, DUCKDB, countries)
 from sources import rec, split_names, UA, OSM_KEYS, _run
 
@@ -67,7 +67,7 @@ def country_polygon(cc):
     if os.path.exists(p):
         return open(p, "rb").read()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    con = duckdb.connect()
+    con = db()
     con.execute("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
     wkb = con.execute(f"""SELECT ST_AsWKB(ST_Union_Agg(geometry)) FROM read_parquet(
         's3://overturemaps-us-west-2/release/2026-10-21.0/theme=divisions/type=division_area/*', hive_partitioning=1)
@@ -80,7 +80,7 @@ def inside(cc, pts):
     """Indexes of (lon, lat) points that fall inside the country."""
     if not pts:
         return set()
-    con = duckdb.connect()
+    con = db()
     con.execute("INSTALL spatial; LOAD spatial;")
     con.execute("CREATE TABLE pt (i INTEGER, lon DOUBLE, lat DOUBLE)")
     con.executemany("INSERT INTO pt VALUES (?, ?, ?)", [(i, lo, la) for i, (lo, la) in enumerate(pts)])
@@ -177,7 +177,7 @@ def fetch_fsq(cc, cfg, step, raw_dir):
         raise RuntimeError("Foursquare يحتاج رمز Hugging Face (مجاني) — أضفه في إعدادات المصدر")
     x0, x1, y0, y1 = countries()[cc]["bbox"]
     raw = os.path.join(raw_dir, f"fsq_{cc}.parquet")
-    con = duckdb.connect()
+    con = db()
     con.execute(f"SET temp_directory='{raw_dir}/tmp'; {DUCKDB} INSTALL httpfs; LOAD httpfs; "
                 "SET enable_progress_bar=true; SET enable_progress_bar_print=false; SET http_retries=8;")
     con.execute(f"CREATE SECRET hf (TYPE huggingface, TOKEN '{token}')")
@@ -334,7 +334,7 @@ def companies_house(step):
         sel = ", ".join(f'"{col[a]}" AS {b}' for a, b in [("CompanyName", "name"), ("CompanyNumber", "num"),
               ("RegAddress.AddressLine1", "a1"), ("RegAddress.AddressLine2", "a2"), ("RegAddress.PostTown", "town"),
               ("RegAddress.County", "county"), ("RegAddress.PostCode", "postcode"), ("SICCode.SicText_1", "sic")])
-        duckdb.connect().execute(f"""COPY (SELECT {sel} FROM read_csv('{csv_path}', all_varchar=true, header=true, ignore_errors=true)
+        db().execute(f"""COPY (SELECT {sel} FROM read_csv('{csv_path}', all_varchar=true, header=true, ignore_errors=true)
             WHERE "{col['CompanyStatus']}" = 'Active') TO '{out}' (FORMAT PARQUET)""")
         os.remove(csv_path); os.remove(z)
     return out
@@ -349,7 +349,7 @@ def fetch_companies_house(cc, cfg, step, raw_dir):
         return
     cap = int(cfg["sources"].get("companies_house", {}).get("maxRows", 50000) or 0)
     sectors = set(cfg.get("sectors") or [])
-    con = duckdb.connect()
+    con = db()
     cur = con.execute(f"SELECT * FROM '{p}'")
     cols = [d[0] for d in cur.description]
     n = 0
@@ -393,7 +393,7 @@ def google_cities(cc, raw_dir, k):
     """Biggest localities for the country, from the Overture download of this run, else the country itself."""
     raw = os.path.join(raw_dir, f"overture_{cc}.parquet")
     if os.path.exists(raw):
-        rows = duckdb.connect().execute(f"""SELECT locality, count(*) n, median(lat), median(lon) FROM '{raw}'
+        rows = db().execute(f"""SELECT locality, count(*) n, median(lat), median(lon) FROM '{raw}'
             WHERE locality IS NOT NULL AND lat IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT {k * 4}""").fetchall()
         # the same city under its Arabic and English names (المنامة / Manama) has the same centre: keep the bigger one
         out = []

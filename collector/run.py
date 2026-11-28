@@ -14,7 +14,7 @@ Sources run side by side (one thread each); countries run in order within a sour
 import csv, gzip, json, os, re, signal, sys, threading, time, traceback
 from collections import Counter, defaultdict
 import duckdb
-from lib import COLUMNS, S, countries, name_key, host_of, score, tier, SHARED_HOSTS
+from lib import db, COLUMNS, S, countries, name_key, host_of, score, tier, SHARED_HOSTS
 from sources import FETCHERS, SOURCE_NAMES, fetch_osm
 import enrich as web
 import extra
@@ -139,7 +139,7 @@ def seen_before(run, step_id):
     if not files:
         return set()
     try:
-        return {r[0] for r in duckdb.connect().execute(
+        return {r[0] for r in db().execute(
             "SELECT DISTINCT id FROM read_json(?, format='newline_delimited', ignore_errors=true, columns={id: 'VARCHAR'}) WHERE id <> ''",
             [files]).fetchall()}
     except Exception:
@@ -397,7 +397,7 @@ def finish(run):
     f.close()
     os.replace(f"{d}/leads.csv.tmp", f"{d}/leads.csv")
     run.status["phase"] = "indexing"; run.save(True)
-    duckdb.connect().execute(f"COPY (SELECT * FROM read_csv('{d}/leads.csv', all_varchar=true, header=true)) TO '{d}/leads.parquet' (FORMAT PARQUET)")
+    db().execute(f"COPY (SELECT * FROM read_csv('{d}/leads.csv', all_varchar=true, header=true)) TO '{d}/leads.parquet' (FORMAT PARQUET)")
     summ = {k: (dict(v) if isinstance(v, Counter) else v) for k, v in summ.items()}
     summ["total"] = n
     summ["size"] = os.path.getsize(f"{d}/leads.csv")

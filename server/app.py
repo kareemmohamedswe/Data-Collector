@@ -3,22 +3,49 @@
 Each run is a folder in data/runs/<id> (see collector/run.py). The API starts runs as their own process
 group, so a run keeps going if this server reloads, and stops with the group on cancel.
 """
-import csv, hashlib, json, os, re, shutil, signal, subprocess, sys, time, uuid
-from collections import Counter
+import csv, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback, uuid
+from collections import Counter, deque
 import duckdb
-from fastapi import FastAPI, HTTPException, Body
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Body, Request
+from fastapi.responses import FileResponse, JSONResponse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLLECTOR = os.path.join(ROOT, "collector")
 PY = sys.executable   # the venv the API runs in (in production ~/leads-python, see scripts/python.js)
 sys.path.insert(0, COLLECTOR)
-from lib import countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
+from lib import db, countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
 RUNS = os.path.join(DATA, "runs")
 os.makedirs(RUNS, exist_ok=True)
 
 app = FastAPI(title="Leads Collector")
 _releases = {"t": 0, "v": []}
+_errors = deque(maxlen=20)   # the latest unhandled errors, for /api/debug
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    """A 500 says what went wrong (every /api route is behind the login), and /api/debug keeps the latest ones."""
+    tb = traceback.format_exception(exc)
+    print(f"[api] {request.method} {request.url.path} failed:\n{''.join(tb)}", file=sys.stderr, flush=True)
+    error = f"{type(exc).__name__}: {exc}"[:500]
+    _errors.append({"t": time.time(), "path": request.url.path, "error": error, "where": tb[-2].strip()[:400] if len(tb) > 1 else ""})
+    return JSONResponse({"detail": f"خطأ في الخادم: {error}"}, status_code=500)
+
+
+@app.get("/api/debug")
+async def debug():
+    """Why the API fails on a host: latest errors and the process limits. Async, so it needs no worker thread."""
+    def read(p):
+        try:
+            return open(p).read()
+        except OSError:
+            return ""
+    keep = ("Max processes", "Max open files", "Max address space", "Max stack size")
+    limits = {l[:26].strip(): " / ".join(l[26:].split()[:2]) for l in read("/proc/self/limits").splitlines()[1:] if l[:26].strip() in keep}
+    threads = re.search(r"Threads:\s+(\d+)", read("/proc/self/status"))
+    return {"errors": list(_errors)[::-1], "cpus": os.cpu_count(), "pythonThreads": threading.active_count(),
+            "processThreads": int(threads.group(1)) if threads else None, "limits": limits,
+            "data": DATA, "python": sys.executable, "pid": os.getpid()}
 
 
 def run_dir(rid):
@@ -114,7 +141,7 @@ def search(q: str = "", limit: int = 20):
     if len(digits) >= 5:
         args["d"] = f"%{digits}%"
         where += ["""regexp_replace("Phone", '\\D', '', 'g') LIKE $d""", """regexp_replace("Mobile / WhatsApp", '\\D', '', 'g') LIKE $d"""]
-    rows = duckdb.connect().execute(f"""SELECT filename, "Lead ID", "Company Name", "Company Name (Arabic)", "Sector", "City", "Country",
+    rows = db().execute(f"""SELECT filename, "Lead ID", "Company Name", "Company Name (Arabic)", "Sector", "City", "Country",
         "Phone", "Email", "Website" FROM read_parquet($files, filename=true, union_by_name=true) WHERE {' OR '.join(where)}
         LIMIT {max(1, min(limit, 50))}""", args).fetchall()
     names = {}
@@ -328,7 +355,7 @@ def rows(rid: str, q: str = "", country: str = "", sector: str = "", source: str
     if contact == "phone": where.append("\"Phone\" <> ''")
     if contact == "email": where.append("\"Email\" <> ''")
     w = ("WHERE " + " AND ".join(where)) if where else ""
-    con = duckdb.connect()
+    con = db()
     total = con.execute(f"SELECT count(*) FROM {src} {w}", args).fetchone()[0]
     size = max(1, min(size, 200))
     cur = con.execute(f"SELECT * FROM {src} {w} LIMIT {size} OFFSET {(max(page, 1) - 1) * size}", args)
@@ -359,7 +386,7 @@ def live(rid: str):
         return {"total": 0, "phone": 0, "mobile": 0, "email": 0, "mapped": 0, "new": 0, "bySource": {}, "newBySource": {}, "bySector": {},
                 "perMinute": [], "recent": [],
                 "milestones": ok}
-    con = duckdb.connect()
+    con = db()
     con.execute(f"CREATE TEMP TABLE l AS SELECT * FROM {src} WHERE t IS NOT NULL")
     total, phone, mobile, email, mapped, new = con.execute(
         "SELECT count(*), count(*) FILTER (ph), count(*) FILTER (mob), count(*) FILTER (em), count(*) FILTER (lat IS NOT NULL), count(*) FILTER (new) FROM l").fetchone()
@@ -384,7 +411,7 @@ def points(rid: str, since: float = 0):
     src = _live(run_dir(rid))
     if not src:
         return {"points": [], "more": False}
-    rows = duckdb.connect().execute(f"""SELECT round(t, 3), s, round(lat, 5), round(lon, 5), n, sec, city, id, ph, em, new FROM {src}
+    rows = db().execute(f"""SELECT round(t, 3), s, round(lat, 5), round(lon, 5), n, sec, city, id, ph, em, new FROM {src}
         WHERE lat IS NOT NULL AND lon IS NOT NULL AND t > ? ORDER BY t LIMIT 50001""", [since]).fetchall()
     return {"points": rows[:50000], "more": len(rows) > 50000}
 
