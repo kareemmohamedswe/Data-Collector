@@ -24,6 +24,9 @@ const PASSWORD = process.env.APP_PASSWORD || ''
 const SOCK = path.join(DATA, 'api.sock').length < 100 ? path.join(DATA, 'api.sock')
   : path.join(os.tmpdir(), `lc-${crypto.createHash('sha1').update(DATA).digest('hex').slice(0, 12)}`, 'api.sock')
 const PIDFILE = path.join(DATA, 'api.pid')
+// LiteSpeed/Passenger may run several copies of this server at once. They share one API: the copy whose pid is in
+// this file owns it (starts, restarts and stops it); the others only forward to it, and take over if the owner dies.
+const LOCK = path.join(DATA, 'api.owner')
 
 if (!PASSWORD && process.env.NODE_ENV === 'production') {
   console.error('APP_PASSWORD is not set: refusing to serve the app without a password in production.')
@@ -38,6 +41,64 @@ let api = null
 let apiUp = false
 let apiNote = 'starting'
 let stopping = false
+let owner = false
+
+function alive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0) } catch (e) { if (e.code !== 'EPERM') return false }
+  // a reused pid is some other program: only a node process counts as an owner
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('node') } catch { return true }
+}
+
+function lockPid() {
+  try { return Number(fs.readFileSync(LOCK, 'utf8')) || 0 } catch { return 0 }
+}
+
+function claim() {
+  // atomic: link() fails if another copy got the lock first
+  const mine = `${LOCK}.${process.pid}`
+  fs.writeFileSync(mine, String(process.pid))
+  try {
+    for (let i = 0; i < 2; i++) {
+      try { fs.linkSync(mine, LOCK); return true } catch (e) { if (e.code !== 'EEXIST') throw e }
+      const pid = lockPid()
+      if (pid === process.pid) return true
+      if (alive(pid)) return false
+      fs.rmSync(LOCK, { force: true })   // its owner is gone
+    }
+    return false
+  } finally {
+    fs.rmSync(mine, { force: true })
+  }
+}
+
+function release() {
+  if (lockPid() === process.pid) fs.rmSync(LOCK, { force: true })
+}
+
+function ping() {
+  return new Promise((done) => {
+    const r = http.get({ socketPath: SOCK, path: '/api/ping', timeout: 3000 }, (res) => { res.resume(); done(res.statusCode < 500) })
+    r.on('timeout', () => r.destroy())
+    r.on('error', () => done(false))
+  })
+}
+
+// every copy checks the API; a copy that isn't the owner takes over only when the owner is gone
+async function watch() {
+  const up = await ping()
+  if (up !== apiUp) console.log(`[server] API is ${up ? 'up' : 'down'}${owner ? '' : ' (shared)'}`)
+  apiUp = up
+  if (owner && lockPid() !== process.pid) owner = false   // another copy took over after we looked dead
+  if (!owner && !alive(lockPid()) && claim()) {
+    owner = true
+    console.log('[server] this copy now runs the API')
+    startApi()
+  } else if (!owner && !up) {
+    apiNote = 'starting (another copy runs the API)'
+  }
+  setTimeout(watch, apiUp ? 5000 : 1000)
+}
 
 function killStale() {
   // a previous server killed with SIGKILL leaves its API behind, holding the data folder
@@ -80,30 +141,25 @@ async function startApi() {
     { cwd: ROOT, stdio: 'inherit', env: { ...process.env, LC_DATA_DIR: DATA } })
   fs.writeFileSync(PIDFILE, String(api.pid))
   const started = Date.now()
-  api.on('exit', (code) => {
+  api.on('exit', (code, signal) => {
     api = null
     apiUp = false
     if (stopping) return
-    apiNote = `restarting (exited with ${code})`
-    console.error(`[server] API exited with ${code}, restarting`)
+    if (lockPid() !== process.pid) { owner = false; return }   // another copy owns the API now
+    apiNote = `restarting (exited with ${code ?? signal})`
+    console.error(`[server] API exited with ${code ?? signal}, restarting`)
     setTimeout(startApi, Date.now() - started < 10_000 ? 15_000 : 1_000)   // back off if it dies on start
   })
-  const probe = setInterval(() => {
-    if (!api) return clearInterval(probe)
-    http.get({ socketPath: SOCK, path: '/api/stats' }, (r) => {
-      r.resume()
-      if (r.statusCode === 200) { apiUp = true; clearInterval(probe); console.log('[server] API is up') }
-    }).on('error', () => {})
-  }, 1000)
 }
 
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => {
-    stopping = true
-    if (api) api.kill('SIGTERM')
-    process.exit(0)
-  })
-}
+// LiteSpeed ends an idle copy with process.exit(): the owner still stops its API and frees the lock,
+// so the next copy starts the API from its own (possibly newer) build
+process.on('exit', () => {
+  stopping = true
+  if (api) api.kill('SIGTERM')
+  release()
+})
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0))
 
 // ---------------------------------------------------------------- requests
 
@@ -167,5 +223,5 @@ http.createServer((req, res) => {
   serveStatic(req, res)
 }).listen(PORT, () => {
   console.log(`[server] http://localhost:${PORT} · data in ${DATA}${PASSWORD ? '' : ' · no password (APP_PASSWORD unset)'}`)
-  startApi()
+  watch()
 })

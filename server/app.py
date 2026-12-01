@@ -116,6 +116,11 @@ def meta():
     }
 
 
+@app.get("/api/ping")
+def ping():
+    return {"ok": True}
+
+
 @app.get("/api/stats")
 def stats():
     runs = [overview(r) for r in os.listdir(RUNS) if os.path.isdir(os.path.join(RUNS, r))]
