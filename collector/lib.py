@@ -11,16 +11,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # runs and download caches; on a host that replaces the app folder on deploy, point this outside it
 DATA = os.path.abspath(os.environ.get("LC_DATA_DIR") or os.path.join(HERE, "..", "data"))
 # DuckDB's share of the machine: shared hosting kills a process that goes over its memory limit, and caps the
-# account's threads, while DuckDB on its own takes a thread per server core and most of the RAM
+# account's threads, while DuckDB on its own takes a thread per server core and most of the RAM. DuckDB 2 also keeps
+# a separate I/O pool (async_threads) of 4 per core: 256 on Hostinger's 64-core host, which used up the account's
+# threads during a run and left the API unable to start (2026-12-01). Every DuckDB instance gets both caps.
 DUCKDB_MEMORY = os.environ.get("LC_DUCKDB_MEMORY", "4GB")
 DUCKDB_THREADS = int(os.environ.get("LC_DUCKDB_THREADS", 8))
-DUCKDB = f"SET memory_limit='{DUCKDB_MEMORY}'; SET threads={DUCKDB_THREADS};"
+DUCKDB_ASYNC_THREADS = int(os.environ.get("LC_DUCKDB_ASYNC_THREADS", 4))
+DUCKDB = (f"SET memory_limit='{DUCKDB_MEMORY}'; SET threads={DUCKDB_THREADS}; "
+          f"SET async_threads={DUCKDB_ASYNC_THREADS};")
 
 
 def db():
     """A DuckDB connection held to that share: use this, never a bare duckdb.connect()."""
     import duckdb
-    return duckdb.connect(config={"memory_limit": DUCKDB_MEMORY, "threads": DUCKDB_THREADS})
+    return duckdb.connect(config={"memory_limit": DUCKDB_MEMORY, "threads": DUCKDB_THREADS,
+                                  "async_threads": DUCKDB_ASYNC_THREADS})
 
 COLUMNS = ["Lead ID", "Source File", "Source Lead ID", "Data Source", "Lead Type", "Lead Tier", "Lead Score", "Source Score",
            "Company Name", "Company Name (Arabic)", "Sector", "Sub-Category", "Contact Person", "Job Title", "Country", "Region",
