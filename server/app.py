@@ -32,6 +32,10 @@ def db():
     with _duck_lock:
         if _duck is None:
             _duck = new_db()
+            # the run beside it needs the account's memory more: snapshots that don't fit spill to disk instead
+            os.makedirs(f"{DATA}/tmp", exist_ok=True)
+            _duck.execute(f"SET memory_limit='{os.environ.get('LC_API_DUCKDB_MEMORY', '1GB')}'; "
+                          f"SET temp_directory='{DATA}/tmp'")
         return _duck.cursor()
 
 
@@ -375,7 +379,7 @@ def delete(rid: str):
 
 # ================================================================ data
 
-SNAPSHOT_EVERY = 30   # seconds a run's records snapshot is reused after a step finishes
+SNAPSHOT_EVERY = 120  # seconds a run's records or points snapshot is reused after its files change
 _snapshots = {}       # run dir -> {"sig": the records files it was built from, "t": when, "lock": one builder at a time}
 _snapshots_lock = threading.Lock()
 
@@ -591,21 +595,69 @@ def live(rid: str):
     }
 
 
+_psnaps = {}   # run dir -> {"sig": {file: (size, mtime_ns)} the snapshot holds, "t": built at, "lock"}
+
+
+def _points_snapshot(d, p):
+    """The map points of the live files no step has written to for a minute, in one Parquet file sorted by time
+    (column f: the file each came from). Rebuilt at most every SNAPSHOT_EVERY seconds, when that set of files has
+    changed. Returns (path or None, the files it holds)."""
+    with _snapshots_lock:
+        st = _psnaps.setdefault(d, {"sig": {}, "t": 0, "lock": threading.Lock()})
+    snap = f"{d}/points-snapshot.parquet"
+    have = bool(st["sig"]) and os.path.exists(snap)
+    if not os.path.isdir(p):
+        return (snap, st["sig"]) if have else (None, {})
+    now = time.time()
+    settled = {e.name: (e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(p)
+               if e.name.endswith(".jsonl") and e.stat().st_size and now - e.stat().st_mtime > 60}
+    if not settled or (have and (settled == st["sig"] or now - st["t"] < SNAPSHOT_EVERY)):
+        return (snap, st["sig"]) if have else (None, {})
+    if st["lock"].acquire(blocking=not have):
+        try:
+            if settled != st["sig"]:
+                paths = [f"{p}/{n}" for n in settled]
+                db().execute(f"""COPY (SELECT regexp_extract(filename, '[^/]+$') AS f, t, s, lat, lon, n, sec, city, id, ph, em, new
+                    FROM read_json({"[" + ", ".join("'" + x.replace("'", "''") + "'" for x in paths) + "]"},
+                                   format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS}, filename=true)
+                    WHERE lat IS NOT NULL AND lon IS NOT NULL AND t IS NOT NULL ORDER BY t
+                    ) TO '{snap}.tmp' (FORMAT PARQUET, ROW_GROUP_SIZE 20000)""")
+                os.replace(f"{snap}.tmp", snap)
+                st.update(sig=settled, t=time.time())
+        finally:
+            st["lock"].release()
+    return (snap, st["sig"]) if st["sig"] and os.path.exists(snap) else (None, {})
+
+
 @app.get("/api/runs/{rid}/points")
 def points(rid: str, since: float = 0):
     """Map points that arrived after `since`, oldest first, as [t, source, lat, lon, name, sector, city, id, phone, email, new]
     (new: no earlier run collected it; null for runs from before that was recorded).
     Callers ask again from a few seconds before the newest point they hold and drop repeats by source and id:
     a point written just before a slower thread's flush can carry an earlier time than one already seen.
-    Only the files written to since then are read: a point's file was last changed at or after the point's time."""
-    p = f"{run_dir(rid)}/live"
-    files = [e.path for e in os.scandir(p) if e.name.endswith(".jsonl") and e.stat().st_size
-             and e.stat().st_mtime >= since - 5] if os.path.isdir(p) else []
-    if not files:
+    Files no step is writing to come from a snapshot sorted by time, so a page reads only its own slice (reading
+    every file for each 50,000-point page took 11 s a page at 870k points); the others are read as they are,
+    and only those written to since `since`: a point's file was last changed at or after the point's time."""
+    d = run_dir(rid)
+    p = f"{d}/live"
+    cur = {e.name: (e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(p)
+           if e.name.endswith(".jsonl") and e.stat().st_size} if os.path.isdir(p) else {}
+    snap, sig = _points_snapshot(d, p)
+    drop = [n for n in sig if cur.get(n) != sig[n]]   # changed since the snapshot: read from the file instead
+    files = [f"{p}/{n}" for n, (size, mtime) in cur.items() if sig.get(n) != (size, mtime) and mtime / 1e9 >= since - 5]
+    parts = []
+    if snap and len(drop) < len(sig):
+        parts.append(f"SELECT t, s, lat, lon, n, sec, city, id, ph, em, new FROM read_parquet('{snap}') "
+                     "WHERE t > $since AND NOT list_contains($drop, f)")
+    if files:
+        parts.append(f"""SELECT t, s, lat, lon, n, sec, city, id, ph, em, new
+            FROM read_json($files, format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS})
+            WHERE lat IS NOT NULL AND lon IS NOT NULL AND t > $since""")
+    if not parts:
         return {"points": [], "more": False}
+    args = {"since": since, **({"drop": drop} if snap and len(drop) < len(sig) else {}), **({"files": files} if files else {})}
     rows = db().execute(f"""SELECT round(t, 3), s, round(lat, 5), round(lon, 5), n, sec, city, id, ph, em, new
-        FROM read_json($files, format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS})
-        WHERE lat IS NOT NULL AND lon IS NOT NULL AND t > $since ORDER BY t LIMIT 50001""", {"files": files, "since": since}).fetchall()
+        FROM ({' UNION ALL '.join(parts)}) ORDER BY t LIMIT 50001""", args).fetchall()
     # encoded here, in the worker thread: FastAPI would encode 50,000 points on the event loop and hold up /api/ping
     return Response(json.dumps({"points": rows[:50000], "more": len(rows) > 50000}, ensure_ascii=False),
                     media_type="application/json")
