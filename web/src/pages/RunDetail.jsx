@@ -313,15 +313,15 @@ function Console({ id, live }) {
   useEffect(() => {
     next.current = 0
     setLines([])
-    let stop = false
+    let stop = false, t
     const load = () => api.get(`/runs/${id}/events?after=${next.current}`).then((d) => {
       if (stop) return
       next.current = d.next
       if (d.events.length) setLines((l) => [...l, ...d.events].slice(-800))
     }).catch(() => {})
-    load()
-    const t = setInterval(load, live ? 1000 : 6000)
-    return () => { stop = true; clearInterval(t) }
+    const tick = () => load().finally(() => { if (!stop) t = setTimeout(tick, live ? 1000 : 6000) })
+    tick()
+    return () => { stop = true; clearTimeout(t) }
   }, [id, live])
   useEffect(() => {
     const b = box.current

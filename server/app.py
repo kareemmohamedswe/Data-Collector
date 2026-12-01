@@ -3,21 +3,45 @@
 Each run is a folder in data/runs/<id> (see collector/run.py). The API starts runs as their own process
 group, so a run keeps going if this server reloads, and stops with the group on cancel.
 """
-import csv, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback, uuid
+import csv, hashlib, heapq, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback, uuid
 from collections import Counter, deque
+from contextlib import asynccontextmanager
+import anyio
 import duckdb
 from fastapi import FastAPI, HTTPException, Body, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLLECTOR = os.path.join(ROOT, "collector")
 PY = sys.executable   # the venv the API runs in (in production ~/leads-python, see scripts/python.js)
 sys.path.insert(0, COLLECTOR)
-from lib import db, countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
+from lib import db as new_db, countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
 RUNS = os.path.join(DATA, "runs")
 os.makedirs(RUNS, exist_ok=True)
 
-app = FastAPI(title="Leads Collector")
+# Hostinger caps the whole account at about 200 threads (sites, API and runs together). Each DuckDB instance
+# brings its own pool, so the API keeps one instance and gives every caller a cursor on it; and sync endpoints share
+# a pool of API_THREADS instead of anyio's 40, so requests piling up behind a slow one can't take the account down.
+API_THREADS = int(os.environ.get("LC_API_THREADS", 12))
+_duck, _duck_lock = None, threading.Lock()
+
+
+def db():
+    """A cursor on the API's one DuckDB instance (its own connection: temp tables and interrupts stay per caller)."""
+    global _duck
+    with _duck_lock:
+        if _duck is None:
+            _duck = new_db()
+        return _duck.cursor()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = API_THREADS
+    yield
+
+
+app = FastAPI(title="Leads Collector", lifespan=lifespan)
 _releases = {"t": 0, "v": []}
 _errors = deque(maxlen=20)   # the latest unhandled errors, for /api/debug
 
@@ -134,7 +158,8 @@ def meta():
 
 
 @app.get("/api/ping")
-def ping():
+async def ping():
+    """Async: it answers from the event loop, so a pool busy with slow requests doesn't make the API look dead."""
     return {"ok": True}
 
 
@@ -342,20 +367,55 @@ def delete(rid: str):
 
 # ================================================================ data
 
-def _source(d):
-    """The finished file, or while a run is collecting, the records gathered so far."""
-    if os.path.exists(f"{d}/leads.parquet"):
-        return f"'{d}/leads.parquet'", True
+SNAPSHOT_EVERY = 30   # seconds a run's records snapshot is reused after a step finishes
+_snapshots = {}       # run dir -> {"sig": the records files it was built from, "t": when, "lock": one builder at a time}
+_snapshots_lock = threading.Lock()
+
+
+def _records_snapshot(d):
+    """While a run is collecting: its finished steps (records/*.jsonl.gz) in one Parquet file, rebuilt at most every
+    SNAPSHOT_EVERY seconds and only when a step has finished since. Reading the gzipped JSON on every poll of the
+    table took longer than the poll interval once a run passed a few hundred thousand records."""
     rec = f"{d}/records"
-    if os.path.isdir(rec) and any(f.endswith(".jsonl.gz") for f in os.listdir(rec)):
-        return f"""(SELECT src_id AS "Lead ID", label AS "Data Source", name AS "Company Name", name_ar AS "Company Name (Arabic)",
-            coalesce(nullif(sector,''),'Unclassified') AS "Sector", sub AS "Sub-Category", cc AS "Country", region AS "Region", city AS "City",
-            address AS "Address", coalesce(json_extract_string(to_json(phones), '$[0][0]'),'') AS "Phone",
-            coalesce(json_extract_string(to_json(emails), '$[0]'),'') AS "Email", website AS "Website",
-            facebook AS "Facebook", instagram AS "Instagram", linkedin AS "LinkedIn", CAST(conf AS VARCHAR) AS "Source Score",
-            '' AS "Lead Tier", '' AS "Lead Score"
-          FROM read_json('{d}/records/*.jsonl.gz', union_by_name=true, format='newline_delimited'))""", False
-    return None, False
+    if not os.path.isdir(rec):
+        return None
+    files = sorted((e.name, e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(rec) if e.name.endswith(".jsonl.gz"))
+    if not files:
+        return None
+    snap = f"{d}/records-snapshot.parquet"
+    with _snapshots_lock:
+        st = _snapshots.setdefault(d, {"sig": None, "t": 0, "lock": threading.Lock()})
+    have = st["sig"] is not None and os.path.exists(snap)
+    if have and (st["sig"] == files or time.time() - st["t"] < SNAPSHOT_EVERY):
+        return snap
+    # with a snapshot in hand, a caller that finds a rebuild under way uses the current one instead of waiting
+    if st["lock"].acquire(blocking=not have):
+        try:
+            if st["sig"] != files:
+                paths = "[" + ", ".join("'" + f"{rec}/{f[0]}".replace("'", "''") + "'" for f in files) + "]"
+                db().execute(f"""COPY (SELECT src_id AS "Lead ID", label AS "Data Source", name AS "Company Name", name_ar AS "Company Name (Arabic)",
+                    coalesce(nullif(sector,''),'Unclassified') AS "Sector", sub AS "Sub-Category", cc AS "Country", region AS "Region", city AS "City",
+                    address AS "Address", coalesce(json_extract_string(to_json(phones), '$[0][0]'),'') AS "Phone",
+                    coalesce(json_extract_string(to_json(emails), '$[0]'),'') AS "Email", website AS "Website",
+                    facebook AS "Facebook", instagram AS "Instagram", linkedin AS "LinkedIn", CAST(conf AS VARCHAR) AS "Source Score",
+                    '' AS "Lead Tier", '' AS "Lead Score"
+                  FROM read_json({paths}, union_by_name=true, format='newline_delimited')) TO '{snap}.tmp' (FORMAT PARQUET)""")
+                os.replace(f"{snap}.tmp", snap)
+                st.update(sig=files, t=time.time())
+        finally:
+            st["lock"].release()
+    return snap if os.path.exists(snap) else None
+
+
+def _source(d):
+    """The finished file, or while a run is collecting, a snapshot of the records gathered so far."""
+    if os.path.exists(f"{d}/leads.parquet"):
+        for f in (f"{d}/records-snapshot.parquet", f"{d}/records-snapshot.parquet.tmp"):
+            if os.path.exists(f):
+                os.remove(f)
+        return f"'{d}/leads.parquet'", True
+    snap = _records_snapshot(d)
+    return (f"'{snap}'", False) if snap else (None, False)
 
 
 @app.get("/api/runs/{rid}/rows")
@@ -397,29 +457,128 @@ def _live(d):
     return f"read_json('{p}/*.jsonl', format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS})"
 
 
+RECENT = 60
+_tallies = {}   # run dir -> {"lock", "files": {name: tally}}: /live's counts, kept up to date line by line
+_tallies_lock = threading.Lock()
+
+
+def _tally():
+    return {"off": 0, "head": b"", "total": 0, "phone": 0, "mobile": 0, "email": 0, "mapped": 0, "new": 0,
+            "bySource": Counter(), "newBySource": Counter(), "bySector": Counter(), "perMinute": Counter(),
+            "recent": deque(maxlen=RECENT)}
+
+
+def _read_new_lines(path, a):
+    """Adds to a file's tally the complete lines written since the last call. A step that restarts rewrites its
+    file: then it's shorter than what was read, or starts differently, and its tally starts over."""
+    with open(path, "rb") as f:
+        head = f.read(256)
+        if a["off"] and (os.fstat(f.fileno()).st_size < a["off"] or not head.startswith(a["head"])):
+            a.clear(); a.update(_tally())
+        f.seek(a["off"])
+        chunk = f.read()
+    end = chunk.rfind(b"\n") + 1   # the last line may still be half-written: it's read next time
+    if not end:
+        return
+    if not a["off"]:
+        a["head"] = head[:min(len(head), end)]
+    a["off"] += end
+    for line in chunk[:end].splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        t = e.get("t") if isinstance(e, dict) else None
+        if not isinstance(t, (int, float)):
+            continue
+        s, new = e.get("s"), bool(e.get("new"))
+        a["total"] += 1
+        a["phone"] += bool(e.get("ph")); a["mobile"] += bool(e.get("mob")); a["email"] += bool(e.get("em"))
+        a["mapped"] += e.get("lat") is not None; a["new"] += new
+        a["bySource"][s] += 1; a["newBySource"][s] += new
+        a["bySector"][e.get("sec") or "Unclassified"] += 1
+        a["perMinute"][int(t // 60 * 60)] += 1
+        a["recent"].append({k: e.get(k) for k in ("t", "s", "n", "sec", "sub", "city", "cc", "ph", "em")})
+
+
+def _tally_settled(p, files, names):
+    """First read of the files no step is writing to (unchanged for a minute), in one DuckDB pass: Python takes
+    ~30 s for a run of 800k records on the host's CPUs, DuckDB a few. A file that changes meanwhile, or doesn't
+    end in a complete line, is left to _read_new_lines."""
+    now, todo = time.time(), {}
+    for n in names:
+        if n in files:
+            continue
+        st = os.stat(f"{p}/{n}")
+        if st.st_size and now - st.st_mtime > 60:
+            with open(f"{p}/{n}", "rb") as f:
+                head = f.read(256)
+                f.seek(st.st_size - 1)
+                if f.read(1) == b"\n":
+                    todo[f"{p}/{n}"] = (n, st.st_size, st.st_mtime_ns, head)
+    if not todo:
+        return
+    con = db()
+    con.execute(f"""CREATE TEMP TABLE l AS SELECT filename AS f, t, s, n, sec, sub, city, cc, lat, ph, mob, em, new
+        FROM read_json($files, format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS}, filename=true)
+        WHERE t IS NOT NULL""", {"files": list(todo)})
+    out = {f: _tally() for f in todo}
+    for f, *v in con.execute("""SELECT f, count(*), count(*) FILTER (ph), count(*) FILTER (mob), count(*) FILTER (em),
+            count(*) FILTER (lat IS NOT NULL), count(*) FILTER (new) FROM l GROUP BY f""").fetchall():
+        out[f].update(zip(("total", "phone", "mobile", "email", "mapped", "new"), v))
+    for f, s, c, cn in con.execute("SELECT f, s, count(*), count(*) FILTER (new) FROM l GROUP BY f, s").fetchall():
+        out[f]["bySource"][s] = c; out[f]["newBySource"][s] = cn
+    for f, sec, c in con.execute("SELECT f, coalesce(nullif(sec, ''), 'Unclassified'), count(*) FROM l GROUP BY 1, 2").fetchall():
+        out[f]["bySector"][sec] = c
+    for f, m, c in con.execute("SELECT f, CAST(floor(t / 60) * 60 AS BIGINT), count(*) FROM l GROUP BY 1, 2").fetchall():
+        out[f]["perMinute"][m] = c
+    for f, *r in con.execute("""SELECT f, t, s, n, sec, sub, city, cc, ph, em FROM l
+            QUALIFY row_number() OVER (PARTITION BY f ORDER BY t DESC) <= ? ORDER BY f, t""", [RECENT]).fetchall():
+        out[f]["recent"].append(dict(zip(("t", "s", "n", "sec", "sub", "city", "cc", "ph", "em"), r)))
+    con.close()
+    for f, (n, size, mtime, head) in todo.items():
+        st = os.stat(f)
+        if st.st_size == size and st.st_mtime_ns == mtime:   # else it changed under the read: Python reads it
+            files[n] = dict(out[f], off=size, head=head[:size])
+
+
 @app.get("/api/runs/{rid}/live")
 def live(rid: str):
     """Coverage, sectors, sources, records per minute and the latest arrivals, over everything collected so far,
-    with the latest finished steps (the log's 'ok' lines) for the activity feed."""
+    with the latest finished steps (the log's 'ok' lines) for the activity feed.
+    Each live file's counts are kept between calls and only its new lines are read: reading every file on every
+    poll took longer than the poll interval once a run passed a few hundred thousand records."""
     d = run_dir(rid)
     ok = [e for e in (json.loads(l) for l in event_lines(d)[-400:] if l.strip()) if e.get("level") == "ok"][-6:]
-    src = _live(d)
-    if not src:
-        return {"total": 0, "phone": 0, "mobile": 0, "email": 0, "mapped": 0, "new": 0, "bySource": {}, "newBySource": {}, "bySector": {},
-                "perMinute": [], "recent": [],
-                "milestones": ok}
-    con = db()
-    con.execute(f"CREATE TEMP TABLE l AS SELECT * FROM {src} WHERE t IS NOT NULL")
-    total, phone, mobile, email, mapped, new = con.execute(
-        "SELECT count(*), count(*) FILTER (ph), count(*) FILTER (mob), count(*) FILTER (em), count(*) FILTER (lat IS NOT NULL), count(*) FILTER (new) FROM l").fetchone()
-    recent = con.execute("SELECT t, s, n, sec, sub, city, cc, ph, em FROM l ORDER BY t DESC LIMIT 60").fetchall()
+    p = f"{d}/live"
+    names = sorted(f for f in os.listdir(p) if f.endswith(".jsonl")) if os.path.isdir(p) else []
+    with _tallies_lock:
+        state = _tallies.setdefault(d, {"lock": threading.Lock(), "files": {}})
+    out = {"total": 0, "phone": 0, "mobile": 0, "email": 0, "mapped": 0, "new": 0}
+    by_source, new_by_source, by_sector, per_minute, recent = Counter(), Counter(), Counter(), Counter(), []
+    with state["lock"]:
+        files = state["files"]
+        for gone in set(files) - set(names):
+            del files[gone]
+        _tally_settled(p, files, names)
+        for n in names:
+            a = files.setdefault(n, _tally())
+            try:
+                _read_new_lines(f"{p}/{n}", a)
+            except FileNotFoundError:
+                files.pop(n, None)
+                continue
+            for k in out:
+                out[k] += a[k]
+            by_source.update(a["bySource"]); new_by_source.update(a["newBySource"])
+            by_sector.update(a["bySector"]); per_minute.update(a["perMinute"])
+            recent.extend(a["recent"])
     return {
-        "total": total, "phone": phone, "mobile": mobile, "email": email, "mapped": mapped, "new": new,
-        "bySource": dict(con.execute("SELECT s, count(*) FROM l GROUP BY 1").fetchall()),
-        "newBySource": dict(con.execute("SELECT s, count(*) FILTER (new) FROM l GROUP BY 1").fetchall()),
-        "bySector": dict(con.execute("SELECT coalesce(nullif(sec, ''), 'Unclassified'), count(*) FROM l GROUP BY 1 ORDER BY 2 DESC").fetchall()),
-        "perMinute": con.execute("SELECT CAST(floor(t / 60) * 60 AS BIGINT), count(*) FROM l GROUP BY 1 ORDER BY 1").fetchall(),
-        "recent": [dict(zip(("t", "s", "n", "sec", "sub", "city", "cc", "ph", "em"), r)) for r in recent],
+        **out,
+        "bySource": dict(by_source), "newBySource": dict(new_by_source),
+        "bySector": dict(by_sector.most_common()),
+        "perMinute": sorted(per_minute.items()),
+        "recent": heapq.nlargest(RECENT, recent, key=lambda r: r["t"]),
         "milestones": ok,
     }
 
@@ -429,13 +588,19 @@ def points(rid: str, since: float = 0):
     """Map points that arrived after `since`, oldest first, as [t, source, lat, lon, name, sector, city, id, phone, email, new]
     (new: no earlier run collected it; null for runs from before that was recorded).
     Callers ask again from a few seconds before the newest point they hold and drop repeats by source and id:
-    a point written just before a slower thread's flush can carry an earlier time than one already seen."""
-    src = _live(run_dir(rid))
-    if not src:
+    a point written just before a slower thread's flush can carry an earlier time than one already seen.
+    Only the files written to since then are read: a point's file was last changed at or after the point's time."""
+    p = f"{run_dir(rid)}/live"
+    files = [e.path for e in os.scandir(p) if e.name.endswith(".jsonl") and e.stat().st_size
+             and e.stat().st_mtime >= since - 5] if os.path.isdir(p) else []
+    if not files:
         return {"points": [], "more": False}
-    rows = db().execute(f"""SELECT round(t, 3), s, round(lat, 5), round(lon, 5), n, sec, city, id, ph, em, new FROM {src}
-        WHERE lat IS NOT NULL AND lon IS NOT NULL AND t > ? ORDER BY t LIMIT 50001""", [since]).fetchall()
-    return {"points": rows[:50000], "more": len(rows) > 50000}
+    rows = db().execute(f"""SELECT round(t, 3), s, round(lat, 5), round(lon, 5), n, sec, city, id, ph, em, new
+        FROM read_json($files, format='newline_delimited', ignore_errors=true, columns={LIVE_COLUMNS})
+        WHERE lat IS NOT NULL AND lon IS NOT NULL AND t > $since ORDER BY t LIMIT 50001""", {"files": files, "since": since}).fetchall()
+    # encoded here, in the worker thread: FastAPI would encode 50,000 points on the event loop and hold up /api/ping
+    return Response(json.dumps({"points": rows[:50000], "more": len(rows) > 50000}, ensure_ascii=False),
+                    media_type="application/json")
 
 
 @app.get("/api/runs/{rid}/download")

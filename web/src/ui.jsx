@@ -32,14 +32,15 @@ export const api = {
 }
 
 // Polls `path` every `ms` while `active`; returns [data, reload].
+// The next call waits `ms` after the previous one answers, so a slow server gets fewer requests, never a pile of them.
 export function usePoll(path, ms = 1500, active = true) {
   const [data, setData] = useState(null)
-  const load = useCallback(() => path && api.get(path).then(setData).catch(() => {}), [path])
+  const load = useCallback(() => path ? api.get(path).then(setData).catch(() => {}) : Promise.resolve(), [path])
   useEffect(() => {
-    load()
-    if (!active) return
-    const t = setInterval(load, ms)
-    return () => clearInterval(t)
+    let stop = false, t
+    const tick = () => load().finally(() => { if (!stop && active) t = setTimeout(tick, ms) })
+    tick()
+    return () => { stop = true; clearTimeout(t) }
   }, [load, ms, active])
   return [data, load]
 }

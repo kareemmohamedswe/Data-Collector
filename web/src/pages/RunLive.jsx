@@ -93,7 +93,7 @@ export function LiveMap({ run, live }) {
   // points: everything once, then what arrived since (with a few seconds of overlap, repeats dropped by key)
   useEffect(() => {
     pts.current = new Map(); newest.current = 0; setSel(null); setVersion((v) => v + 1)
-    let stop = false
+    let stop = false, t
     const load = async () => {
       for (let more = true; more && !stop;) {
         const d = await api.get(`/runs/${run.id}/points?since=${Math.max(0, newest.current - 10)}`).catch(() => null)
@@ -103,10 +103,10 @@ export function LiveMap({ run, live }) {
         more = d.more
       }
     }
-    load()
-    if (!active) return () => { stop = true }
-    const t = setInterval(load, 3000)
-    return () => { stop = true; clearInterval(t) }
+    // the next call waits for the previous one: the first, reading every point, can take longer than 3 s
+    const tick = () => load().finally(() => { if (!stop && active) t = setTimeout(tick, 3000) })
+    tick()
+    return () => { stop = true; clearTimeout(t) }
   }, [run.id, active])
 
   const visible = useMemo(() => [...pts.current].filter(([, p]) => (!src || p[1] === src) && (!onlyNew || p[10])), [version, src, onlyNew])
