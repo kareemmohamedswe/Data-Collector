@@ -32,10 +32,14 @@ def db():
     with _duck_lock:
         if _duck is None:
             _duck = new_db()
-            # the run beside it needs the account's memory more: snapshots that don't fit spill to disk instead
+            # the run beside it needs the account's memory more: snapshots that don't fit spill to disk instead.
+            # At 1 GB, a deploy (old and new API overlap, each building snapshots) beside a 0.9 GB run ended with the
+            # run killed without a word, most likely by the account's memory limit (2026-12-01).
             os.makedirs(f"{DATA}/tmp", exist_ok=True)
-            _duck.execute(f"SET memory_limit='{os.environ.get('LC_API_DUCKDB_MEMORY', '1GB')}'; "
-                          f"SET temp_directory='{DATA}/tmp'")
+            # 2 threads: fewer buffers in flight, so a snapshot's sort fits in the cap and spills the rest
+            _duck.execute(f"SET memory_limit='{os.environ.get('LC_API_DUCKDB_MEMORY', '512MB')}'; "
+                          f"SET threads={int(os.environ.get('LC_API_DUCKDB_THREADS', 2))}; "
+                          f"SET preserve_insertion_order=false; SET temp_directory='{DATA}/tmp'")
         return _duck.cursor()
 
 
