@@ -1,6 +1,7 @@
 // Production entry point (Hostinger's startup file): one Node process on $PORT that
-//   - asks for a password (HTTP Basic, APP_USER / APP_PASSWORD) on everything but /healthz,
-//   - serves the built UI from web/dist,
+//   - signs people in (APP_USER / APP_PASSWORD) from the UI's own sign-in page, with a signed session cookie;
+//     HTTP Basic still works for scripts (curl -u), but the browser's pop-up is never asked for,
+//   - serves the built UI from web/dist (the UI itself is public; everything under /api needs a session),
 //   - runs the API (FastAPI, server/app.py) as a child on a Unix socket in the data folder, and forwards /api to it.
 // The socket keeps the API off the loopback port range, which other accounts on shared hosting can reach.
 // Collection runs are their own process groups (see server/app.py), so they keep going if this process restarts.
@@ -174,16 +175,112 @@ function same(a, b) {
   return crypto.timingSafeEqual(x, y)
 }
 
+function checkLogin(user, pass) {
+  // both compared every time, so a wrong user name takes as long as a wrong password
+  const u = same(String(user || ''), USER)
+  const p = same(String(pass || ''), PASSWORD)
+  return u && p
+}
+
+// ---------------------------------------------------------------- sessions
+
+// A cookie holds {user, expiry} signed with a key kept in the data folder, so every copy of this server (and every
+// restart) accepts it. The key mixes in the password: changing APP_PASSWORD signs everybody out.
+const COOKIE = 'step_session'
+const DAY = 86_400_000
+const SESSION_KEY = (() => {
+  const file = path.join(DATA, 'session.key')
+  let secret
+  try { secret = fs.readFileSync(file) } catch {
+    try { fs.writeFileSync(file, crypto.randomBytes(32), { flag: 'wx', mode: 0o600 }) } catch { /* another copy made it */ }
+    secret = fs.readFileSync(file)
+  }
+  return crypto.createHmac('sha256', secret).update(`${USER}\n${PASSWORD}`).digest()
+})()
+
+const sign = (data) => crypto.createHmac('sha256', SESSION_KEY).update(data).digest('base64url')
+
+function makeSession(user, remember) {
+  const exp = Date.now() + (remember ? 30 * DAY : DAY / 2)
+  const data = Buffer.from(JSON.stringify({ u: user, exp })).toString('base64url')
+  return { value: `${data}.${sign(data)}`, maxAge: remember ? 30 * 86_400 : null }
+}
+
+function readSession(req) {
+  const raw = (req.headers.cookie || '').split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))
+  if (!raw) return null
+  const [data, mac] = raw.slice(COOKIE.length + 1).split('.')
+  if (!data || !mac || !same(mac, sign(data))) return null
+  try {
+    const s = JSON.parse(Buffer.from(data, 'base64url').toString())
+    return s.u === USER && s.exp > Date.now() ? s : null
+  } catch { return null }
+}
+
+function cookie(req, value, maxAge) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production'
+  return [`${COOKIE}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', secure && 'Secure',
+    maxAge != null && `Max-Age=${maxAge}`].filter(Boolean).join('; ')
+}
+
 function authorised(req) {
   if (!PASSWORD) return true
+  if (readSession(req)) return true
   const [kind, value] = (req.headers.authorization || '').split(' ')
   if (kind !== 'Basic' || !value) return false
   const text = Buffer.from(value, 'base64').toString()
   const i = text.indexOf(':')
-  // both compared every time, so a wrong user name takes as long as a wrong password
-  const user = same(text.slice(0, i), USER)
-  const pass = same(text.slice(i + 1), PASSWORD)
-  return i > 0 && user && pass
+  return i > 0 && checkLogin(text.slice(0, i), text.slice(i + 1))
+}
+
+// at most 8 wrong passwords per address in 15 minutes (per copy of the server: a brake, not a wall)
+const failures = new Map()
+const WINDOW = 15 * 60_000
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim()
+}
+function lockedFor(ip) {
+  const f = failures.get(ip)
+  if (!f || Date.now() - f.first > WINDOW) { failures.delete(ip); return 0 }
+  return f.count >= 8 ? Math.ceil((f.first + WINDOW - Date.now()) / 1000) : 0
+}
+function fail(ip) {
+  const f = failures.get(ip)
+  if (!f || Date.now() - f.first > WINDOW) failures.set(ip, { first: Date.now(), count: 1 })
+  else f.count++
+}
+
+function readJson(req, limit = 4096) {
+  return new Promise((done) => {
+    let body = ''
+    req.on('data', (b) => { body += b; if (body.length > limit) req.destroy() })
+    req.on('end', () => { try { done(JSON.parse(body)) } catch { done({}) } })
+    req.on('error', () => done({}))
+  })
+}
+
+async function auth(req, res) {
+  const route = req.url.split('?')[0]
+  if (route === '/auth/me' && req.method === 'GET') {
+    return authorised(req) ? json(res, 200, { user: USER, open: !PASSWORD }) : json(res, 401, { detail: 'not signed in' })
+  }
+  if (route === '/auth/logout' && req.method === 'POST') {
+    return json(res, 200, { ok: true }, { 'Set-Cookie': cookie(req, '', 0) })
+  }
+  if (route === '/auth/login' && req.method === 'POST') {
+    const ip = clientIp(req)
+    const wait = lockedFor(ip)
+    if (wait) return json(res, 429, { detail: 'too many attempts', retryAfter: wait }, { 'Retry-After': String(wait) })
+    const { user, password, remember } = await readJson(req)
+    if (PASSWORD && !checkLogin(user, password)) {
+      fail(ip)
+      return json(res, 401, { detail: 'wrong user name or password' })
+    }
+    failures.delete(ip)
+    const s = makeSession(USER, !!remember)
+    return json(res, 200, { user: USER }, { 'Set-Cookie': cookie(req, s.value, s.maxAge) })
+  }
+  json(res, 404, { detail: 'not found' })
 }
 
 function forward(req, res) {
@@ -216,10 +313,11 @@ function serveStatic(req, res) {
 
 http.createServer((req, res) => {
   if (req.url === '/healthz') return json(res, 200, { ok: true, api: apiUp ? 'up' : apiNote })
-  if (!authorised(req)) {
-    return json(res, 401, { detail: 'كلمة المرور مطلوبة' }, { 'WWW-Authenticate': 'Basic realm="STEP", charset="UTF-8"' })
+  if (req.url.startsWith('/auth/')) return auth(req, res)
+  if (req.url.startsWith('/api/')) {
+    // no WWW-Authenticate: the UI shows its own sign-in page instead of the browser's pop-up
+    return authorised(req) ? forward(req, res) : json(res, 401, { detail: 'كلمة المرور مطلوبة' })
   }
-  if (req.url.startsWith('/api/')) return forward(req, res)
   serveStatic(req, res)
 }).listen(PORT, () => {
   console.log(`[server] http://localhost:${PORT} · data in ${DATA}${PASSWORD ? '' : ' · no password (APP_PASSWORD unset)'}`)

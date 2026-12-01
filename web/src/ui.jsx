@@ -9,8 +9,21 @@ async function call(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   })
   const data = await r.json().catch(() => ({}))
+  // the session ran out: the gate in main.jsx swaps the app for the sign-in page
+  if (r.status === 401) window.dispatchEvent(new Event('step:signed-out'))
   if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`)
   return data
+}
+
+// The sign-in endpoints live in the Node front door (server.js), beside /api.
+export async function authCall(method, path, body) {
+  const r = await fetch(`/auth${path}`, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const data = await r.json().catch(() => ({}))
+  return { status: r.status, ok: r.ok, data }
 }
 export const api = {
   get: (p) => call('GET', p),
@@ -163,6 +176,13 @@ const PATHS = {
   tag: 'M3 12V4h8l10 10-8 8L3 12zM7.5 7.5h.01',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+  user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5a7.5 7.5 0 0 1 15 0',
+  lock: 'M6 11h12v10H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3M12 15v2',
+  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  eyeOff: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 4l16 16',
+  arrow: 'M19 12H5M11 6l-6 6 6 6',
+  logout: 'M14 4h5v16h-5M9 8l-4 4 4 4M5 12h11',
+  shield: 'M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6l8-3zM8.5 12l2.5 2.5 4.5-5',
 }
 export function Icon({ name, size = 18, stroke = 1.7 }) {
   return (

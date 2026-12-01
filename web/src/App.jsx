@@ -1,5 +1,5 @@
 import { NavLink, Route, Routes } from 'react-router'
-import { Icon, MetaProvider, ToastProvider, useMeta, usePoll } from './ui.jsx'
+import { authCall, Icon, MetaProvider, ToastProvider, useMeta, usePoll } from './ui.jsx'
 import Overview from './pages/Overview.jsx'
 import NewRun from './pages/NewRun.jsx'
 import Runs from './pages/Runs.jsx'
@@ -7,7 +7,12 @@ import RunDetail from './pages/RunDetail.jsx'
 import Sources from './pages/Sources.jsx'
 import { Bell, SearchPalette } from './tools.jsx'
 
-function Side() {
+async function signOut() {
+  await authCall('POST', '/logout').catch(() => {})
+  window.dispatchEvent(new Event('step:signed-out'))
+}
+
+function Side({ canSignOut }) {
   const [stats] = usePoll('/stats', 3000)
   const meta = useMeta()
   return (
@@ -35,17 +40,18 @@ function Side() {
         <div><span className="live-dot" />متصل بالخادم</div>
         <div>إصدار Overture <b className="ltr">{meta?.releases?.[0] || '…'}</b></div>
         <div>{meta ? `${meta.countries.length} دولة · ${meta.sectors.length} قطاعًا` : 'جارٍ التحميل…'}</div>
+        {canSignOut && <button type="button" className="side__out" onClick={signOut}><Icon name="logout" size={14} />تسجيل الخروج</button>}
       </div>
     </aside>
   )
 }
 
-export default function App() {
+export default function App({ canSignOut }) {
   return (
     <MetaProvider>
       <ToastProvider>
         <div className="app">
-          <Side />
+          <Side canSignOut={canSignOut} />
           <main className="main">
             <div className="content">
               <Routes>
