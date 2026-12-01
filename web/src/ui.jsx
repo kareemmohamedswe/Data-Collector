@@ -34,7 +34,14 @@ export function usePoll(path, ms = 1500, active = true) {
 const MetaCtx = createContext(null)
 export function MetaProvider({ children }) {
   const [meta, setMeta] = useState(null)
-  useEffect(() => { api.get('/meta').then(setMeta) }, [])
+  useEffect(() => {
+    // every page needs the country list: if the server is still starting or the call fails, keep asking
+    let timer, done = false
+    const load = () => api.get('/meta').then((m) => { if (!done) setMeta(m) })
+      .catch(() => { if (!done) timer = setTimeout(load, 3000) })
+    load()
+    return () => { done = true; clearTimeout(timer) }
+  }, [])
   return <MetaCtx.Provider value={meta}>{children}</MetaCtx.Provider>
 }
 export const useMeta = () => useContext(MetaCtx)

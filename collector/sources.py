@@ -30,11 +30,13 @@ def split_names(primary, ar="", en=""):
 # ================================================================ Overture Maps
 
 def overture_releases():
-    con = db()
-    con.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
-    rows = con.execute("""SELECT DISTINCT regexp_extract(file,'release/([^/]+)/',1) r
-        FROM glob('s3://overturemaps-us-west-2/release/*/theme=places/type=place/*') ORDER BY r DESC""").fetchall()
-    return [r[0] for r in rows if r[0]]
+    """Newest first. One S3 listing of the release folders: globbing every places file through DuckDB took over a
+    minute on shared hosting, longer than the proxy waits."""
+    r = requests.get("https://overturemaps-us-west-2.s3.amazonaws.com/",
+                     params={"list-type": "2", "prefix": "release/", "delimiter": "/"}, timeout=15)
+    r.raise_for_status()
+    found = re.findall(r"<Prefix>release/([^/<]+)/</Prefix>", r.text)
+    return sorted(set(found), reverse=True)
 
 
 def fetch_overture(cc, cfg, step, raw_dir):

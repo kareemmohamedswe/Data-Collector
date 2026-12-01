@@ -99,15 +99,32 @@ def overview(rid):
 
 # ================================================================ meta
 
+_releases_lock = threading.Lock()
+
+
+def _refresh_releases():
+    try:
+        from sources import overture_releases
+        found = overture_releases()[:6]
+        if found:
+            _releases["v"] = found
+    except Exception as e:
+        print(f"[meta] Overture releases: {e}", file=sys.stderr)
+    finally:
+        _releases["t"] = time.time()   # a failure waits the same hour; the fallback below covers it
+        _releases_lock.release()
+
+
 @app.get("/api/meta")
 def meta():
-    if time.time() - _releases["t"] > 3600:
-        try:
-            from sources import overture_releases
-            _releases["v"] = overture_releases()[:6]
-            _releases["t"] = time.time()
-        except Exception:
-            _releases["v"] = _releases["v"] or ["2026-10-21.0"]
+    # the page waits on this call, so the network lookup never holds it for more than a few seconds
+    if time.time() - _releases["t"] > 3600 and _releases_lock.acquire(blocking=False):
+        t = threading.Thread(target=_refresh_releases, daemon=True)
+        t.start()
+        if not _releases["v"]:
+            t.join(5)
+    if not _releases["v"]:
+        _releases["v"] = ["2026-10-21.0"]
     C = countries()
     return {
         "countries": [{k: c.get(k) for k in ("code", "name", "ar", "region", "population", "bbox")} for c in C.values()],
