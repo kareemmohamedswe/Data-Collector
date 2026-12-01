@@ -224,13 +224,21 @@ def list_runs():
     return sorted(rows, key=lambda r: r["createdAt"] or 0, reverse=True)
 
 
+# Starts the run in its own session and exits: the run is then no child of the API. LiteSpeed stops the app's
+# process tree when the app restarts (a deploy, restart.txt), which cancelled runs that were children of the API.
+_LAUNCH = ("import subprocess, sys; log = open(sys.argv[1], 'a'); "
+           "p = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2], stdin=subprocess.DEVNULL, stdout=log, stderr=log, "
+           "start_new_session=True); print(p.pid)")
+
+
 def spawn(d):
-    log = open(f"{d}/collector.log", "a")
-    p = subprocess.Popen([PY, "-u", os.path.join(COLLECTOR, "run.py"), d], cwd=COLLECTOR, stdout=log, stderr=log,
-                         start_new_session=True)
+    run_py = os.path.join(COLLECTOR, "run.py")
+    out = subprocess.run([PY, "-c", _LAUNCH, f"{d}/collector.log", COLLECTOR, PY, "-u", run_py, d],
+                         capture_output=True, text=True, timeout=30, check=True).stdout
+    pid = int(out.split()[-1])
     # status.json carries the pid as soon as the process writes it; set it now so the UI never sees a gap
     st = read_json(f"{d}/status.json", {}) or {}
-    st.update(state="running", pid=p.pid, phase=st.get("phase") or "starting")
+    st.update(state="running", pid=pid, phase=st.get("phase") or "starting")
     st.setdefault("steps", [])
     json.dump(st, open(f"{d}/status.json", "w"))
 
