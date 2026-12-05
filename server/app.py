@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLLECTOR = os.path.join(ROOT, "collector")
 PY = sys.executable   # the venv the API runs in (in production ~/leads-python, see scripts/python.js)
 sys.path.insert(0, COLLECTOR)
-from lib import db as new_db, countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA  # noqa: E402
+from lib import db as new_db, countries, SECTORS, REGIONS, PRESETS, COLUMNS, DATA, ACTIVITIES, ACTIVITY_TERMS  # noqa: E402
 RUNS = os.path.join(DATA, "runs")
 os.makedirs(RUNS, exist_ok=True)
 
@@ -90,11 +90,32 @@ def run_dir(rid):
 
 
 def alive(pid):
+    if os.name == "nt":   # os.kill(pid, 0) on Windows sends Ctrl+C (signal 0 is CTRL_C_EVENT there) rather than testing
+        if not isinstance(pid, int) or pid <= 0:
+            return False
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code, name, size = ctypes.c_ulong(), ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259   # STILL_ACTIVE
+        # Windows hands a dead run's pid to the next process soon: only a Python process is one of ours
+        ok = ok and k.QueryFullProcessImageNameW(h, 0, name, ctypes.byref(size)) and "python" in os.path.basename(name.value).lower()
+        k.CloseHandle(h)
+        return bool(ok)
     try:
         os.kill(pid, 0)
         return True
     except (OSError, TypeError):
         return False
+
+
+def _entries(p):
+    """(entry, stat) for a folder's files. On Windows a scandir entry carries the size and time NTFS last wrote to
+    the folder, which lag for a file still open for writing (a run's live files), so those are read from the file."""
+    for e in os.scandir(p):
+        yield e, (os.stat(e.path) if os.name == "nt" else e.stat())
 
 
 def read_json(p, default=None):
@@ -163,6 +184,12 @@ def meta():
         "regions": list(REGIONS) + ["Other"], "presets": PRESETS, "sectors": SECTORS, "releases": _releases["v"],
         "columns": COLUMNS,
     }
+
+
+@app.get("/api/activities")
+def activities():
+    """The 35 groups and 1,000 activities a run can be limited to, names only (the match terms stay on the server)."""
+    return [{"id": g["id"], "ar": g["ar"], "items": [{"id": a["id"], "ar": a["ar"]} for a in g["items"]]} for g in ACTIVITIES]
 
 
 @app.get("/api/ping")
@@ -264,7 +291,8 @@ def create_run(body: dict = Body(...)):
     name = (body.get("name") or "").strip() or f"Leads_{len(cc)}_Countries_{time.strftime('%Y-%m-%d')}"
     cfg = {"name": re.sub(r"[^\w\- ]", "", name)[:80], "createdAt": time.time(), "countries": cc,
            "sectors": [s for s in body.get("sectors", []) if s in SECTORS],
-           "keywords": [k for k in body.get("keywords", []) if k.strip()][:20], "sources": src,
+           "keywords": [k for k in body.get("keywords", []) if k.strip()][:20],
+           "activities": [i for i in body.get("activities", []) if i in ACTIVITY_TERMS], "sources": src,
            "overture": {"release": src.get("overture", {}).get("release") or (_releases["v"] or ["2026-10-21.0"])[0],
                         "minConfidence": float(src.get("overture", {}).get("minConfidence", 0.5))},
            "gleif": {"maxPerCountry": int(src.get("gleif", {}).get("maxPerCountry", 5000))},
@@ -354,7 +382,9 @@ def cancel(rid: str):
     d = run_dir(rid)
     st = load_status(d)
     if st.get("state") in ("running", "paused") and alive(st.get("pid")):
-        os.killpg(os.getpgid(st["pid"]), signal.SIGTERM)
+        open(f"{d}/cancel", "w").close()   # the run checks for it twice a second (the only way on Windows)
+        if os.name != "nt":
+            os.killpg(os.getpgid(st["pid"]), signal.SIGTERM)
     unpause(rid)
     return {"ok": True}
 
@@ -376,7 +406,16 @@ def resume(rid: str):
 @app.delete("/api/runs/{rid}")
 def delete(rid: str):
     d = run_dir(rid)
+    pid = load_status(d).get("pid")
     cancel(rid)
+    if os.name == "nt":   # its open files can't be deleted until it has stopped; stop it hard after 10 s
+        for _ in range(20):
+            if not alive(pid):
+                break
+            time.sleep(0.5)
+        else:
+            os.kill(pid, signal.SIGTERM)   # TerminateProcess
+            time.sleep(1)
     shutil.rmtree(d, ignore_errors=True)
     return {"ok": True}
 
@@ -427,8 +466,10 @@ def _source(d):
     """The finished file, or while a run is collecting, a snapshot of the records gathered so far."""
     if os.path.exists(f"{d}/leads.parquet"):
         for f in (f"{d}/records-snapshot.parquet", f"{d}/records-snapshot.parquet.tmp"):
-            if os.path.exists(f):
+            try:
                 os.remove(f)
+            except OSError:   # gone, or (Windows) another request is reading it: removed on a later call
+                pass
         return f"'{d}/leads.parquet'", True
     snap = _records_snapshot(d)
     return (f"'{snap}'", False) if snap else (None, False)
@@ -613,8 +654,8 @@ def _points_snapshot(d, p):
     if not os.path.isdir(p):
         return (snap, st["sig"]) if have else (None, {})
     now = time.time()
-    settled = {e.name: (e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(p)
-               if e.name.endswith(".jsonl") and e.stat().st_size and now - e.stat().st_mtime > 60}
+    settled = {e.name: (st.st_size, st.st_mtime_ns) for e, st in _entries(p)
+               if e.name.endswith(".jsonl") and st.st_size and now - st.st_mtime > 60}
     if not settled or (have and (settled == st["sig"] or now - st["t"] < SNAPSHOT_EVERY)):
         return (snap, st["sig"]) if have else (None, {})
     if st["lock"].acquire(blocking=not have):
@@ -644,8 +685,8 @@ def points(rid: str, since: float = 0):
     and only those written to since `since`: a point's file was last changed at or after the point's time."""
     d = run_dir(rid)
     p = f"{d}/live"
-    cur = {e.name: (e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(p)
-           if e.name.endswith(".jsonl") and e.stat().st_size} if os.path.isdir(p) else {}
+    cur = {e.name: (st.st_size, st.st_mtime_ns) for e, st in _entries(p)
+           if e.name.endswith(".jsonl") and st.st_size} if os.path.isdir(p) else {}
     snap, sig = _points_snapshot(d, p)
     drop = [n for n in sig if cur.get(n) != sig[n]]   # changed since the snapshot: read from the file instead
     files = [f"{p}/{n}" for n, (size, mtime) in cur.items() if sig.get(n) != (size, mtime) and mtime / 1e9 >= since - 5]

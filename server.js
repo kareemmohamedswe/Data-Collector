@@ -6,6 +6,7 @@
 // The socket keeps the API off the loopback port range, which other accounts on shared hosting can reach.
 // Collection runs are their own process groups (see server/app.py), so they keep going if this process restarts.
 const http = require('http')
+const net = require('net')
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
@@ -25,6 +26,22 @@ const PASSWORD = process.env.APP_PASSWORD || ''
 const SOCK = path.join(DATA, 'api.sock').length < 100 ? path.join(DATA, 'api.sock')
   : path.join(os.tmpdir(), `lc-${crypto.createHash('sha1').update(DATA).digest('hex').slice(0, 12)}`, 'api.sock')
 const PIDFILE = path.join(DATA, 'api.pid')
+// Windows: Python's asyncio there has no Unix sockets, so the API listens on a free loopback port, kept in this file
+// for the other copies. The app is local on Windows (Start-Windows.bat), not on shared hosting.
+const WIN = process.platform === 'win32'
+const PORTFILE = path.join(DATA, 'api.port')
+let apiPort = 0
+function target() {
+  if (!WIN) return { socketPath: SOCK }
+  if (!owner) { try { apiPort = Number(fs.readFileSync(PORTFILE, 'utf8')) || 0 } catch { /* not started yet */ } }
+  return { host: '127.0.0.1', port: apiPort }
+}
+function freePort() {
+  return new Promise((done, fail) => {
+    const s = net.createServer().once('error', fail)
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)) })
+  })
+}
 // LiteSpeed/Passenger may run several copies of this server at once. They share one API: the copy whose pid is in
 // this file owns it (starts, restarts and stops it); the others only forward to it, and take over if the owner dies.
 const LOCK = path.join(DATA, 'api.owner')
@@ -61,7 +78,11 @@ function claim() {
   fs.writeFileSync(mine, String(process.pid))
   try {
     for (let i = 0; i < 2; i++) {
-      try { fs.linkSync(mine, LOCK); return true } catch (e) { if (e.code !== 'EEXIST') throw e }
+      try { fs.linkSync(mine, LOCK); return true } catch (e) {
+        if (e.code !== 'EEXIST') {   // no hard links (a FAT or exFAT drive): an exclusive create is the next best thing
+          try { fs.writeFileSync(LOCK, String(process.pid), { flag: 'wx' }); return true } catch (e2) { if (e2.code !== 'EEXIST') throw e2 }
+        }
+      }
       const pid = lockPid()
       if (pid === process.pid) return true
       if (alive(pid)) return false
@@ -79,7 +100,8 @@ function release() {
 
 function ping() {
   return new Promise((done) => {
-    const r = http.get({ socketPath: SOCK, path: '/api/ping', timeout: 3000 }, (res) => { res.resume(); done(res.statusCode < 500) })
+    if (WIN && !target().port) return done(false)
+    const r = http.get({ ...target(), path: '/api/ping', timeout: 3000 }, (res) => { res.resume(); done(res.statusCode < 500) })
     r.on('timeout', () => r.destroy())
     r.on('error', () => done(false))
   })
@@ -102,7 +124,9 @@ async function watch() {
 }
 
 function killStale() {
-  // a previous server killed with SIGKILL leaves its API behind, holding the data folder
+  // a previous server killed with SIGKILL leaves its API behind, holding the data folder.
+  // Not on Windows: there is no /proc to tell its pid from a reused one, and a stale API there holds only its own port.
+  if (WIN) return
   try {
     const pid = Number(fs.readFileSync(PIDFILE, 'utf8'))
     const cmd = fs.existsSync(`/proc/${pid}/cmdline`) ? fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8') : 'uvicorn'
@@ -138,8 +162,16 @@ async function startApi() {
   }
   killStale()
   apiNote = 'starting'
-  api = spawn(python.VENV_PY, ['-m', 'uvicorn', 'app:app', '--app-dir', 'server', '--uds', SOCK, '--no-access-log'],
-    { cwd: ROOT, stdio: 'inherit', env: { ...process.env, LC_DATA_DIR: DATA } })
+  let where = ['--uds', SOCK]
+  if (WIN) {
+    apiPort = await freePort()
+    fs.writeFileSync(PORTFILE, String(apiPort))
+    where = ['--host', '127.0.0.1', '--port', String(apiPort)]
+  }
+  // PYTHONUTF8: the API and the runs read and write Arabic text files without naming the encoding, and Python on
+  // Windows would otherwise use the system code page; elsewhere UTF-8 is already the default
+  api = spawn(python.VENV_PY, ['-m', 'uvicorn', 'app:app', '--app-dir', 'server', ...where, '--no-access-log'],
+    { cwd: ROOT, stdio: 'inherit', env: { ...process.env, LC_DATA_DIR: DATA, PYTHONUTF8: '1' } })
   fs.writeFileSync(PIDFILE, String(api.pid))
   const started = Date.now()
   api.on('exit', (code, signal) => {
@@ -160,7 +192,8 @@ process.on('exit', () => {
   if (api) api.kill('SIGTERM')
   release()
 })
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0))
+// SIGHUP: a closed terminal, and on Windows a closed console window; without it the lock keeps a dead pid
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => process.exit(0))
 
 // ---------------------------------------------------------------- requests
 
@@ -287,7 +320,7 @@ function forward(req, res) {
   if (!apiUp) return json(res, 503, { detail: `الخادم يبدأ، أعد المحاولة بعد قليل (${apiNote})` }, { 'Retry-After': '5' })
   const headers = { ...req.headers }
   delete headers.authorization
-  const up = http.request({ socketPath: SOCK, path: req.url, method: req.method, headers }, (r) => {
+  const up = http.request({ ...target(), path: req.url, method: req.method, headers }, (r) => {
     res.writeHead(r.statusCode, r.headers)
     r.pipe(res)
   })
@@ -319,7 +352,8 @@ http.createServer((req, res) => {
     return authorised(req) ? forward(req, res) : json(res, 401, { detail: 'كلمة المرور مطلوبة' })
   }
   serveStatic(req, res)
-}).listen(PORT, () => {
+// HOST: the local launcher (scripts/local.js) sets 127.0.0.1, so the app, which has no password there, stays off the network
+}).listen(PORT, process.env.HOST || undefined, () => {
   console.log(`[server] http://localhost:${PORT} · data in ${DATA}${PASSWORD ? '' : ' · no password (APP_PASSWORD unset)'}`)
   watch()
 })

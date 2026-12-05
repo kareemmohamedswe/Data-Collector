@@ -520,7 +520,7 @@ function BarTable({ title, sub, rows, total, label = 'السجلات', ltr }) {
   )
 }
 
-const DROP_AR = { 'other sector': 'قطاع غير مختار', keyword: 'لا تطابق الكلمات المفتاحية', 'no contact': 'بدون وسيلة تواصل', 'over country cap': 'تجاوز حد الدولة' }
+const DROP_AR = { 'other sector': 'قطاع غير مختار', keyword: 'لا تطابق الكلمات المفتاحية أو الأنشطة', 'no contact': 'بدون وسيلة تواصل', 'over country cap': 'تجاوز حد الدولة' }
 
 function Breakdown({ run, ca }) {
   const s = run.summary

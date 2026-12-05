@@ -1,7 +1,11 @@
 """The sources beyond the first four: OpenStreetMap from Geofabrik extracts, Foursquare Open Source Places,
 AllThePlaces, UK Companies House and Google Places. Downloads that serve every run (a country's .osm.pbf,
 the AllThePlaces index, the Companies House file) live in data/cache and are fetched once."""
-import csv, fcntl, gzip, io, json, os, re, threading, time, zipfile
+import csv, gzip, io, json, os, re, threading, time, zipfile
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 import duckdb, requests
 from lib import (db, clean, phones_of, emails_of, split_links, osm_sector, sector_from_text, overture_sector, title_sub,
                  S, PRE, DATA, DUCKDB, countries)
@@ -17,9 +21,17 @@ class FileLock:
         self.f = open(path + ".lock", "w")
 
     def __enter__(self):
+        if os.name == "nt":   # msvcrt locks a byte range and gives up after 10 tries: keep trying, as flock waits
+            while True:
+                try:
+                    self.f.seek(0); msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1); return
+                except OSError:
+                    time.sleep(1)
         fcntl.flock(self.f, fcntl.LOCK_EX)
 
     def __exit__(self, *a):
+        if os.name == "nt":
+            self.f.seek(0); msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1); return
         fcntl.flock(self.f, fcntl.LOCK_UN)
 
 
@@ -144,8 +156,11 @@ def fetch_osm_geofabrik(cc, cfg, step, raw_dir):
             lon, lat = sum(l.lon for l in locs) / len(locs), sum(l.lat for l in locs) / len(locs)
         key = next(k for k in OSM_KEYS if k in tags)
         found.append((f"{'node' if o.is_node() else 'way'}/{o.id}", key, tags, lon, lat))
-    if os.path.exists(f"{raw_dir}/tmp/nodes_{cc}.idx"):
+    del fp   # closes the node index, which Windows won't delete while it is open
+    try:
         os.remove(f"{raw_dir}/tmp/nodes_{cc}.idx")
+    except OSError:
+        pass
     keep = inside(cc, [(f[3], f[4]) for f in found]) if shared else set(range(len(found)))
     step.log(f"OpenStreetMap {cc}: {len(keep):,} نشاط من ملف Geofabrik {ex['name']}")
     for i, (oid, key, t, lon, lat) in enumerate(found):

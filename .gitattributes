@@ -1,0 +1,4 @@
+# the start files must keep their line endings on every system: cmd.exe misreads a .bat with LF, sh fails on CRLF
+*.bat     text eol=crlf
+*.sh      text eol=lf
+*.command text eol=lf

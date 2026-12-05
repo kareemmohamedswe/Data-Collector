@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import {
   Check, Head, Icon, PRESET_AR, REGION_AR, SOURCE_STYLE, Search, Seg, Toggle, api, flag, n, sectorAr, useMeta, useToast,
@@ -35,6 +35,8 @@ const BADGE = {
 }
 const KEYS = 'lc-source-keys'
 const savedKeys = () => { try { return JSON.parse(localStorage.getItem(KEYS)) || {} } catch { return {} } }
+// one spelling of alef / ta marbuta / ya, so «اسنان» finds «الأسنان»
+const arFold = (s) => s.replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
 const CONTACT_AR = { phone_or_email: 'هاتف أو بريد', phone: 'هاتف', email: 'بريد إلكتروني', any: 'أي وسيلة تواصل', none: 'بدون شرط' }
 
 export default function NewRun() {
@@ -47,6 +49,17 @@ export default function NewRun() {
   const [sectors, setSectors] = useState(() => new Set())
   const [kw, setKw] = useState('')
   const [keywords, setKeywords] = useState([])
+  const [groups, setGroups] = useState(null)
+  useEffect(() => {   // loads once; a failed load retries every 3 s, as /meta does
+    let stop = false, t
+    const load = () => api.get('/activities').then((g) => { if (!stop) setGroups(g) }).catch(() => { if (!stop) t = setTimeout(load, 3000) })
+    load()
+    return () => { stop = true; clearTimeout(t) }
+  }, [])
+  const [acts, setActs] = useState(() => new Set())
+  const [aq, setAq] = useState('')
+  const [aopen, setAopen] = useState(() => new Set())
+  const actName = useMemo(() => Object.fromEntries((groups || []).flatMap((g) => g.items.map((a) => [a.id, a.ar]))), [groups])
   const [src, setSrcState] = useState(() => {
     const k = savedKeys()
     return {
@@ -89,6 +102,8 @@ export default function NewRun() {
   const ql = q.trim().toLowerCase()
   const match = (c) => !ql || c.name.toLowerCase().includes(ql) || c.code.toLowerCase() === ql || (c.ar || '').includes(q.trim())
   const toggle = (set, setter, v) => { const s = new Set(set); s.has(v) ? s.delete(v) : s.add(v); setter(s) }
+  const setActsMany = (ids, on) => { const s = new Set(acts); ids.forEach((i) => (on ? s.add(i) : s.delete(i))); setActs(s) }
+  const aql = arFold(aq.trim())
   const setMany = (codes, on) => { const s = new Set(picked); codes.forEach((c) => (on ? s.add(c) : s.delete(c))); setPicked(s) }
   const enabled = Object.entries(src).filter(([, v]) => v.enabled).map(([k]) => k)
   const pop = [...picked].reduce((a, c) => a + (C[c]?.population || 0), 0)
@@ -104,7 +119,7 @@ export default function NewRun() {
     setBusy(true)
     try {
       const { id } = await api.post('/runs', {
-        name, countries: [...picked], sectors: [...sectors], keywords, requireContact: contact, excludeClosed: closed,
+        name, countries: [...picked], sectors: [...sectors], keywords, activities: [...acts], requireContact: contact, excludeClosed: closed,
         maxPerCountry: Number(cap) || 0,
         sources: { ...src, overture: { ...src.overture, release: src.overture.release || meta.releases[0] } },
       })
@@ -207,6 +222,52 @@ export default function NewRun() {
                 </div>
               )}
             </div>
+            <div className="field" style={{ marginTop: 18 }}>
+              أنشطة (اختياري): يُبقي فقط الأسماء أو التصنيفات التي تطابق أحد الأنشطة المختارة أو إحدى الكلمات المفتاحية، مثل: عيادات الأسنان
+              <div className="country-tools" style={{ marginBottom: 0 }}>
+                <Search value={aq} onChange={setAq} placeholder="ابحث عن نشاط…" />
+                {acts.size > 0 && <button className="chip" onClick={() => setActs(new Set())}><Icon name="x" size={13} />مسح</button>}
+              </div>
+            </div>
+            {!groups ? <div className="empty">جارٍ تحميل الأنشطة…</div> : (
+              <div style={{ maxHeight: 520, overflowY: 'auto', marginTop: 10 }}>
+                {groups.map((g) => {
+                  const list = !aql || arFold(g.ar).includes(aql) ? g.items : g.items.filter((a) => arFold(a.ar).includes(aql))
+                  if (!list.length) return null
+                  const on = g.items.filter((a) => acts.has(a.id)).length
+                  const isOpen = aopen.has(g.id) || !!aql
+                  return (
+                    <div key={g.id} className={`region${isOpen ? ' open' : ''}`}>
+                      <div className="region__head" onClick={() => toggle(aopen, setAopen, g.id)}>
+                        <span className="region__caret"><Icon name="chevron" size={16} /></span>
+                        <span onClick={(e) => { e.stopPropagation(); setActsMany(g.items.map((a) => a.id), on < g.items.length) }}>
+                          <Check on={on === g.items.length} part={on > 0 && on < g.items.length} />
+                        </span>
+                        <span className="region__name">{g.ar}</span>
+                        <span className="region__count">{on}/{g.items.length}</span>
+                      </div>
+                      {isOpen && (
+                        <div className="region__body" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
+                          {list.map((a) => (
+                            <div key={a.id} className="cty" onClick={() => toggle(acts, setActs, a.id)} title={a.ar}>
+                              <Check on={acts.has(a.id)} />
+                              <span>{a.ar}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {acts.size > 0 && (
+              <div className="tags" style={{ marginTop: 12, maxHeight: 280, overflowY: 'auto' }}>
+                {[...acts].map((i) => (
+                  <span key={i} className="tag">{actName[i]}<button onClick={() => toggle(acts, setActs, i)}><Icon name="x" size={13} /></button></span>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* ------------------------------------------------ sources */}
@@ -395,6 +456,7 @@ export default function NewRun() {
             <div className="sum-row"><span className="muted">عدد السكان</span><b className="num">{pop ? `${(pop / 1e6).toFixed(1)}M` : '—'}</b></div>
             <div className="sum-row"><span className="muted">القطاعات</span><b>{sectors.size ? sectors.size : 'الكل'}</b></div>
             <div className="sum-row"><span className="muted">الكلمات المفتاحية</span><b>{keywords.length ? keywords.join('، ') : '—'}</b></div>
+            <div className="sum-row"><span className="muted">الأنشطة</span><b className="num">{acts.size ? n(acts.size) : '—'}</b></div>
             <div className="sum-row"><span className="muted">المصادر</span><b className="ltr">{enabled.map((k) => SOURCE_STYLE[k].short).join(' · ') || '—'}</b></div>
             <div className="sum-row"><span className="muted">الخطوات</span><b className="num">{n(picked.size * enabled.length)}</b></div>
             <div className="sum-row"><span className="muted">شرط التواصل</span><b>{CONTACT_AR[contact]}</b></div>

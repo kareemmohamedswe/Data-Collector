@@ -21,6 +21,34 @@ DUCKDB = (f"SET memory_limit='{DUCKDB_MEMORY}'; SET threads={DUCKDB_THREADS}; "
           f"SET async_threads={DUCKDB_ASYNC_THREADS};")
 
 
+def link(src, dst):
+    """dst points at src: a symlink, or on Windows (where a symlink needs admin rights) a hard link, else a copy."""
+    try:
+        os.symlink(os.path.abspath(src), dst)
+    except OSError:
+        try:
+            os.link(src, dst)
+        except OSError:
+            import shutil
+            shutil.copyfile(src, dst)
+
+
+if os.name == "nt":
+    # Windows refuses to replace a file another process has open (the API reads status.json while a run rewrites it):
+    # retry for a few seconds, as the rename succeeds at once once the reader closes it. Every module imports lib first.
+    import time as _time
+    _os_replace = os.replace
+
+    def _replace(src, dst, *a, **k):
+        for _ in range(100):
+            try:
+                return _os_replace(src, dst, *a, **k)
+            except PermissionError:
+                _time.sleep(0.05)
+        return _os_replace(src, dst, *a, **k)
+    os.replace = _replace
+
+
 def db():
     """A DuckDB connection held to that share: use this, never a bare duckdb.connect()."""
     import duckdb
@@ -96,6 +124,45 @@ def name_key(s):
     s = re.sub(r"[^\w؀-ۿ]+", " ", s)
     s = LEGAL.sub(" ", s)
     return _ws.sub(" ", s).strip()
+
+
+# ---------------------------------------------------------------- activities
+
+# 1,000 activities in 35 groups (activities.json): each has English terms for the sources' sub-category labels
+# ("Dental Clinic") and Arabic terms for Arabic company names. A run can keep only the leads that match the ones picked.
+ACTIVITIES = json.load(open(os.path.join(HERE, "activities.json"), encoding="utf-8"))
+ACTIVITY_TERMS = {a["id"]: a["terms"] for g in ACTIVITIES for a in g["items"]}
+_AR = re.compile(r"[؀-ۿ]")
+
+
+def fold(s):
+    """Lower case, no Arabic diacritics, one form of alef / ta marbuta / ya: how activity terms and lead text compare."""
+    s = re.sub(r"[ً-ْـٰ]", "", (s or "").lower())
+    return re.sub(r"[أإآ]", "ا", s).replace("ة", "ه").replace("ى", "ي")
+
+
+def activity_regex(ids):
+    """One pattern for the terms of the picked activities, run against fold()ed text; None when nothing is picked.
+    Terms match at a word start, so a long term works as a stem ("manufactur"); short ones (5 Latin letters or 3
+    Arabic ones) must be the whole word, so "spa" skips "space" and "صيد" skips "صيدليه". Arabic terms may carry
+    a leading و / ال / بال / لل."""
+    terms = {fold(t) for i in ids or [] for t in ACTIVITY_TERMS.get(i, [])}
+    if not terms:
+        return None
+    alt = lambda ts: "|".join(re.escape(t) for t in sorted(ts, key=len, reverse=True))
+    ar = {t for t in terms if _AR.search(t)}
+    la = terms - ar
+    parts = []
+    if la_long := {t for t in la if len(t) > 5}:
+        parts.append(rf"\b(?:{alt(la_long)})")
+    if la_short := la - la_long:
+        parts.append(rf"\b(?:{alt(la_short)})(?:e?s)?\b")
+    pre = r"(?<!\w)(?:و?(?:ال|بال|لل|ب|ل)?)"
+    if ar_long := {t for t in ar if len(t) > 3}:
+        parts.append(rf"{pre}(?:{alt(ar_long)})")
+    if ar_short := ar - ar_long:
+        parts.append(rf"{pre}(?:{alt(ar_short)})(?!\w)")
+    return re.compile("|".join(parts))
 
 
 # ---------------------------------------------------------------- contacts

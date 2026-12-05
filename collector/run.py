@@ -14,7 +14,7 @@ Sources run side by side (one thread each); countries run in order within a sour
 import csv, gzip, json, os, re, signal, sys, threading, time, traceback
 from collections import Counter, defaultdict
 import duckdb
-from lib import db, COLUMNS, S, countries, name_key, host_of, score, tier, SHARED_HOSTS
+from lib import db, COLUMNS, S, countries, name_key, host_of, score, tier, SHARED_HOSTS, activity_regex, fold
 from sources import FETCHERS, SOURCE_NAMES, fetch_osm
 import enrich as web
 import extra
@@ -318,6 +318,7 @@ def finish(run):
     run.log("دمج المصادر وإزالة المكررات والتقييم…")
     sectors = set(cfg.get("sectors") or [])
     kw = re.compile("|".join(re.escape(k.strip()) for k in cfg.get("keywords", []) if k.strip()), re.I) if any(k.strip() for k in cfg.get("keywords", [])) else None
+    act = activity_regex(cfg.get("activities"))
     keep = CONTACT_RULES[cfg.get("requireContact", "phone_or_email")]
     cap = int(cfg.get("maxPerCountry") or 0)
     C = countries()
@@ -373,8 +374,10 @@ def finish(run):
             o = to_row(m, C[cc]["name"], cfg["name"])
             if sectors and o["Sector"] not in sectors:
                 summ["dropped"]["other sector"] += 1; continue
-            if kw and not kw.search(f"{o['Company Name']} {o['Company Name (Arabic)']} {o['Sub-Category']}"):
-                summ["dropped"]["keyword"] += 1; continue
+            if kw or act:   # typed keywords and picked activities together: matching any one keeps the lead
+                t = f"{o['Company Name']} {o['Company Name (Arabic)']} {o['Sub-Category']}"
+                if not ((kw and kw.search(t)) or (act and act.search(fold(t)))):
+                    summ["dropped"]["keyword"] += 1; continue
             if not keep(o):
                 summ["dropped"]["no contact"] += 1; continue
             out.append(o)
@@ -409,6 +412,9 @@ def main():
     d = os.path.abspath(sys.argv[1])
     run = Run(d)
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    # the API asks for a stop with this file as well as SIGTERM: Windows has no SIGTERM to catch, only a hard kill
+    cancel_file = f"{d}/cancel"
+    if os.path.exists(cancel_file): os.remove(cancel_file)   # left from an earlier stop: this is a resume
     run.save(True)
     run.log(f"بدأت العملية: {len(run.cfg['countries'])} دولة × {sum(1 for s in ORDER if run.cfg['sources'].get(s, {}).get('enabled'))} مصادر")
     threads = [threading.Thread(target=worker, args=(run, s), daemon=True)
@@ -417,6 +423,7 @@ def main():
     stop_at = None
     while any(t.is_alive() for t in threads):
         for t in threads: t.join(0.5)
+        if os.path.exists(cancel_file): STOP.set()
         run.save()
         if STOP.is_set():   # a worker blocked on the network is a daemon thread: give the others 5 s, then leave
             stop_at = stop_at or time.time()

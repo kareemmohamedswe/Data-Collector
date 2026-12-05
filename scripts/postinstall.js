@@ -8,7 +8,8 @@ const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
 function sh(args) {
   console.log(`[postinstall] $ npm ${args.join(' ')}`)
-  const r = spawnSync(npm, args, { stdio: 'inherit', cwd: ROOT })
+  // Node refuses to start a .cmd without a shell on Windows (since 20.12 / 18.20)
+  const r = spawnSync(npm, args, { stdio: 'inherit', cwd: ROOT, shell: process.platform === 'win32' })
   if (r.status !== 0) process.exit(r.status || 1)
 }
 

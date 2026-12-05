@@ -2,7 +2,7 @@
 shape (see `rec`), so the merge never needs to know where a row came from."""
 import json, os, re, threading, time
 import duckdb, requests
-from lib import (db, clean, phones_of, emails_of, split_links, overture_sector, osm_sector, sector_from_text,
+from lib import (db, link, clean, phones_of, emails_of, split_links, overture_sector, osm_sector, sector_from_text,
                  title_sub, EXCLUDE, S, AR, LATIN, DATA, DUCKDB, countries)
 
 UA = {"User-Agent": "LeadsCollector/1.0 (local research tool; contact: admin@localhost)"}
@@ -56,7 +56,7 @@ def fetch_overture(cc, cfg, step, raw_dir):
     os.makedirs(os.path.dirname(shared), exist_ok=True)
     raw = os.path.join(raw_dir, f"overture_{cc}.parquet")
     if os.path.exists(shared) and not os.path.exists(raw):
-        os.symlink(os.path.abspath(shared), raw)
+        link(shared, raw)
     if not os.path.exists(raw):
         sql = f"""COPY (SELECT id, names."primary" AS name, names.common['ar'] AS name_ar, names.common['en'] AS name_en,
               basic_category, taxonomy."primary" AS tax, taxonomy.hierarchy AS hier, confidence, websites, socials, emails, phones,
@@ -90,7 +90,7 @@ def fetch_overture(cc, cfg, step, raw_dir):
         else:
             raise RuntimeError("فشل التنزيل من Overture 4 مرات")
         os.replace(raw + ".tmp", shared)
-        os.symlink(os.path.abspath(shared), raw)
+        link(shared, raw)
 
     con = db()
     total = con.execute(f"SELECT count(*) FROM '{raw}'").fetchone()[0]

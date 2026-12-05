@@ -1,5 +1,4 @@
 duckdb
-pyarrow
 phonenumbers
 requests
 fastapi

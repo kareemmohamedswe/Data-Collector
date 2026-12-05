@@ -18,12 +18,13 @@ const BASE = path.resolve(process.env.LC_PYTHON_DIR
   || (process.env.NODE_ENV === 'production' ? path.join(os.homedir(), 'leads-python') : ROOT))
 const TOOLS = path.join(BASE, '.tools')
 const VENV = path.join(BASE, '.venv')
-const VENV_PY = path.join(VENV, 'bin', 'python')
+const WIN = process.platform === 'win32'
+const VENV_PY = WIN ? path.join(VENV, 'Scripts', 'python.exe') : path.join(VENV, 'bin', 'python')
 const STAMP = path.join(VENV, '.requirements-sha256')   // the requirements.txt the venv was last installed from
 const REQUIREMENTS = path.join(ROOT, 'requirements.txt')
 const UV_VERSION = '0.13.1'
 const PYTHON = '3.12'
-const CHECK = 'import duckdb, fastapi, uvicorn, osmium, phonenumbers, requests, pyarrow'
+const CHECK = 'import duckdb, fastapi, uvicorn, osmium, phonenumbers, requests'
 
 function sh(cmd, args, opts = {}) {
   console.log(`[python] $ ${path.basename(cmd)} ${args.join(' ')}`)
@@ -59,18 +60,23 @@ function uv() {
   const target = {
     'linux-x64': 'x86_64-unknown-linux-gnu', 'linux-arm64': 'aarch64-unknown-linux-gnu',
     'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin',
+    'win32-x64': 'x86_64-pc-windows-msvc', 'win32-arm64': 'aarch64-pc-windows-msvc',
   }[`${process.platform}-${process.arch}`]
   if (!target) throw new Error(`no uv build for ${process.platform}-${process.arch}`)
-  const bin = path.join(TOOLS, `uv-${target}`, 'uv')
+  const dir = path.join(TOOLS, `uv-${target}`)
+  const bin = path.join(dir, WIN ? 'uv.exe' : 'uv')
   if (fs.existsSync(bin) && spawnSync(bin, ['--version'], { stdio: 'ignore' }).status !== 0) {
     fs.rmSync(path.dirname(bin), { recursive: true, force: true })   // copied without its executable bit, or damaged
   }
   if (!fs.existsSync(bin)) {
     fs.mkdirSync(TOOLS, { recursive: true })
-    const tgz = path.join(TOOLS, 'uv.tar.gz')
-    sh('curl', ['-fsSL', '--retry', '3', '-o', tgz, `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${target}.tar.gz`])
-    sh('tar', ['-xzf', tgz, '-C', TOOLS])
-    fs.rmSync(tgz)
+    // the .tar.gz holds a uv-<target> folder; the Windows .zip holds uv.exe at its top, so it goes into that folder
+    // (Windows 10 and later ship curl and a tar that reads zip)
+    const file = path.join(TOOLS, WIN ? 'uv.zip' : 'uv.tar.gz')
+    sh('curl', ['-fsSL', '--retry', '3', '-o', file, `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${target}${WIN ? '.zip' : '.tar.gz'}`])
+    fs.mkdirSync(WIN ? dir : TOOLS, { recursive: true })
+    sh('tar', ['-xf', file, '-C', WIN ? dir : TOOLS])
+    fs.rmSync(file)
   }
   return bin
 }
